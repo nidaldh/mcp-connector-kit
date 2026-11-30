@@ -1,0 +1,102 @@
+"use strict";
+
+// createConnector wiring and the HTTP behaviour that needs no database: an
+// unknown or missing client_id is rejected before any query, and the fake db
+// below answers "no such client".
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const express = require("express");
+const { createConnector, defineTool, HOOKS, loginPage, oauthCore } = require("..");
+const { safeValues } = require("../lib/oauthRouter");
+
+const tool = defineTool({ name: "whoami", description: "who", handler: async (_a, ctx) => ctx.user });
+const fakeDb = { query: async () => [[]] };
+const hooks = Object.fromEntries(HOOKS.map((h) => [h, async () => null]));
+const quiet = { log() {}, error() {} };
+
+function connector(extra = {}) {
+  return createConnector({ db: fakeDb, hooks, tools: [tool], server: { name: "demo", title: "Demo" }, logger: quiet, ...extra });
+}
+
+async function withApp(c, fn) {
+  const app = express();
+  app.use(c.oauthRouter);
+  app.use("/mcp", c.mcpRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  try {
+    await fn(`http://127.0.0.1:${server.address().port}`);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("createConnector refuses missing hooks, db, tools or server name", () => {
+  const { checkLogin, ...five } = hooks;
+  assert.throws(() => createConnector({ db: fakeDb, hooks: five, tools: [tool], server: { name: "x" } }), /checkLogin/);
+  assert.throws(() => createConnector({ hooks, tools: [tool], server: { name: "x" } }), /db/);
+  assert.throws(() => createConnector({ db: fakeDb, hooks, tools: [], server: { name: "x" } }), /tools/);
+  assert.throws(() => createConnector({ db: fakeDb, hooks, tools: [tool], server: {} }), /server.name/);
+  assert.equal(connector({ activity: false }).activityRouter, null);
+  assert.ok(connector().activityRouter);
+});
+
+test("the login page refuses to be framed, and a bad client gets an error page, never a redirect", async () => {
+  assert.equal(oauthCore.NO_FRAMING_HEADERS["Content-Security-Policy"], "frame-ancestors 'none'");
+  await withApp(connector({ loginPage: { locale: "ar" } }), async (base) => {
+    const get = await fetch(`${base}/oauth/authorize?client_id=nope&redirect_uri=https://evil.example/cb`, { redirect: "manual" });
+    assert.equal(get.status, 400);
+    assert.equal(get.headers.get("content-security-policy"), "frame-ancestors 'none'");
+    assert.equal(get.headers.get("x-frame-options"), "DENY");
+    assert.match(await get.text(), /client_id غير معروف/);
+
+    const post = await fetch(`${base}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "response_type=code",
+    });
+    assert.equal(post.status, 400);
+    assert.equal(post.headers.get("x-frame-options"), "DENY");
+  });
+});
+
+test("discovery points at the configured origin and mcp path", async () => {
+  await withApp(connector({ publicOrigin: "https://api.example.com/", oauth: { scope: "demo" } }), async (base) => {
+    const as = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json();
+    assert.equal(as.issuer, "https://api.example.com");
+    assert.deepEqual(as.scopes_supported, ["demo"]);
+    const pr = await (await fetch(`${base}/.well-known/oauth-protected-resource/mcp`)).json();
+    assert.equal(pr.resource, "https://api.example.com/mcp");
+    assert.equal(pr.resource_name, "Demo");
+  });
+});
+
+test("/mcp without a valid token answers 401 with the resource_metadata pointer; GET is 405", async () => {
+  await withApp(connector({ publicOrigin: "https://api.example.com" }), async (base) => {
+    const r = await fetch(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    assert.equal(r.status, 401);
+    assert.equal(r.headers.get("www-authenticate"), 'Bearer realm="demo", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp"');
+    const bad = await fetch(`${base}/mcp`, { method: "POST", headers: { authorization: "Bearer x", "content-type": "application/json" }, body: "{}" });
+    assert.equal(bad.status, 401);
+    assert.equal((await fetch(`${base}/mcp`)).status, 405);
+  });
+});
+
+test("the default login page escapes the client name and shows the redirect host", () => {
+  const html = loginPage.renderDefaultLoginPage({
+    params: { client_id: "c", redirect_uri: "https://claude.ai/api/mcp/auth_callback", state: '"><script>' },
+    clientName: "<img src=x onerror=alert(1)>",
+    options: { appName: "Demo", locale: "en" },
+  });
+  assert.ok(!html.includes("<img src=x"));
+  assert.ok(html.includes("&lt;img src=x"));
+  assert.ok(html.includes("claude.ai"));
+  assert.ok(html.includes('value="&quot;&gt;&lt;script&gt;"'));
+});
+
+test("safeValues never echoes passwords, codes or tokens back into the form", () => {
+  assert.deepEqual(safeValues({ identifier: "a@b.c", password: "x", code: "123456", otp_code: "1", step: "otp" }), { identifier: "a@b.c", step: "otp" });
+});

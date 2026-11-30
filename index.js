@@ -1,0 +1,135 @@
+"use strict";
+
+/**
+ * mcp-connector-kit — one remote MCP connector (Claude custom connectors,
+ * ChatGPT apps) for any Express app with server-side sessions.
+ *
+ *   const { createConnector, defineTool, READ, CREATE, UPDATE } = require("mcp-connector-kit");
+ *   const connector = createConnector({ db, hooks, tools, server: { ... }, ... });
+ *   app.use(connector.oauthRouter);          // at the root, before the 404 handler
+ *   app.use("/mcp", connector.mcpRouter);
+ *
+ * See README.md for the six hooks and the rest of the options.
+ */
+
+const { createOAuthStore } = require("./lib/oauthStore");
+const { createOAuthRouter } = require("./lib/oauthRouter");
+const { createMcpRouter } = require("./lib/mcpRouter");
+const { createActivityStore } = require("./lib/activityStore");
+const activity = require("./lib/activity");
+const protocol = require("./lib/protocol");
+const core = require("./lib/oauthCore");
+const tools = require("./lib/tools");
+const loginPage = require("./lib/loginPage");
+const { makeApi, toolError } = require("./lib/apiClient");
+const { memoryRateLimit } = require("./lib/rateLimit");
+
+const HOOKS = ["createSession", "verifyToken", "deleteSession", "isUserActive", "findSessionIdByToken", "checkLogin"];
+
+function validateHooks(hooks) {
+  const missing = HOOKS.filter((h) => !hooks || typeof hooks[h] !== "function");
+  if (missing.length) throw new Error(`mcp-connector-kit: missing hook(s): ${missing.join(", ")}`);
+  return hooks;
+}
+
+/**
+ * @param {object} config
+ * @param {{query: Function}} config.db        mysql2-style pool
+ * @param {object} config.hooks                the six host functions (README "Hooks")
+ * @param {Array}  config.tools                built with defineTool()
+ * @param {object} config.server               { name, title, version, instructions }
+ * @param {string} [config.publicOrigin]       e.g. process.env.PUBLIC_API_ORIGIN; set it in production
+ * @param {object} [config.oauth]              { scope, resourceName, accessTtlSeconds, refreshTtlMs, codeTtlMs }
+ * @param {object} [config.loginPage]          { appName, locale, texts, identifierType, style, render }
+ * @param {object} [config.api]                { base, timeoutMs, appName, messages }
+ * @param {object|false} [config.activity]     { resolveUserName } or false to turn the log off
+ * @param {Function} [config.rateLimit]        ({ windowMs, max }) => middleware
+ * @param {string} [config.mcpPath]            where the host mounts mcpRouter (default "/mcp")
+ * @param {object} [config.logger]             default console
+ */
+function createConnector(config) {
+  const { db, hooks, server = {}, publicOrigin, oauth = {}, loginPage: page = {}, api = {}, mcpPath = "/mcp", logger = console } = config || {};
+  if (!db || typeof db.query !== "function") throw new Error("mcp-connector-kit: db with query(sql, params) is required");
+  validateHooks(hooks);
+  tools.validateTools(config.tools);
+  if (!server.name) throw new Error("mcp-connector-kit: server.name is required");
+
+  const rateLimit = config.rateLimit || memoryRateLimit;
+  const activityOn = config.activity !== false;
+  const activityStore = activityOn ? createActivityStore({ db, resolveUserName: (config.activity || {}).resolveUserName, logger }) : null;
+
+  const store = createOAuthStore({
+    db,
+    hooks,
+    codeTtlMs: oauth.codeTtlMs,
+    refreshTtlMs: oauth.refreshTtlMs,
+    accessTtlSeconds: oauth.accessTtlSeconds,
+  });
+
+  const appName = page.appName || server.title || server.name;
+  const instructions = [server.instructions, activityOn ? protocol.REASON_INSTRUCTION : null].filter(Boolean).join(" ") || undefined;
+
+  const oauthRouter = createOAuthRouter({
+    store,
+    hooks,
+    publicOrigin,
+    scope: oauth.scope,
+    resourceName: oauth.resourceName || server.title || server.name,
+    mcpPath,
+    loginPage: { ...page, appName },
+    rateLimit,
+    logger,
+    onConnect: activityStore ? (c) => activityStore.recordSafe(activity.buildConnectEntry(c)) : undefined,
+  });
+
+  const mcpRouter = createMcpRouter({
+    hooks,
+    tools: config.tools,
+    serverInfo: { name: server.name, ...(server.title ? { title: server.title } : {}), version: server.version || "1.0.0" },
+    instructions,
+    api: { appName, ...api },
+    publicOrigin,
+    mcpPath,
+    realm: server.name,
+    logger,
+    onToolCall: async (call, who) => {
+      logger.log(`[mcp] user=${who.userId} tools/call ${call.name} ${call.outcome} ${call.durationMs}ms`);
+      if (activityStore) await activityStore.recordSafe(activity.buildToolCallEntry(call, who));
+    },
+  });
+
+  return {
+    oauthRouter,
+    mcpRouter,
+    /** Mount behind your admin guard; null when the activity log is off. */
+    activityRouter: activityStore ? activityStore.router() : null,
+    activity: activityStore,
+    store,
+    /** Run daily: deletes expired codes and dead refresh tokens. */
+    purgeExpired: (opts) => store.purgeExpired(opts),
+  };
+}
+
+module.exports = {
+  createConnector,
+  HOOKS,
+  validateHooks,
+  defineTool: tools.defineTool,
+  validateTools: tools.validateTools,
+  READ: tools.READ,
+  CREATE: tools.CREATE,
+  UPDATE: tools.UPDATE,
+  clean: tools.clean,
+  idempotencyKey: tools.idempotencyKey,
+  makeApi,
+  toolError,
+  memoryRateLimit,
+  loginPage,
+  oauthCore: core,
+  protocol,
+  activity,
+  createOAuthStore,
+  createOAuthRouter,
+  createMcpRouter,
+  createActivityStore,
+};

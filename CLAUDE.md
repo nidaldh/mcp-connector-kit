@@ -1,0 +1,38 @@
+# CLAUDE.md
+
+`mcp-connector-kit` is the shared MCP connector (OAuth 2.1 server + stateless
+Streamable HTTP MCP endpoint) that Nidal's Express projects install from this
+repo. README.md (Arabic) is the full guide: design, the six hooks, tools,
+activity log, security rules, known limits. Read it before changing anything.
+
+## Rules
+
+- **Generic only.** Nothing project-specific lands here: no app names, no
+  Daftra, no Atad, no table other than the `oauth_*` and `mcp_activity_log`
+  tables in `sql/`. Project behaviour enters through the hooks, the tool list,
+  `server.instructions`, `loginPage` and `api.messages`.
+- **A tool calls a route through `ctx.api`, never a service or the database.**
+  Keep `makeApi` refusing any path that leaves the loopback origin.
+- **No new runtime dependencies.** Peer deps are express and zod 4 only. The
+  device VM where projects are often built cannot reach the npm registry.
+- **Changing a hook's signature, a table, or `createConnector` options is a
+  major version.** Every project pins a tag and updates on its own schedule.
+- CommonJS, Node 20+, `"use strict"`, 2-space indent, double quotes.
+
+## Commands
+
+```bash
+npm test                                                           # unit tests, no DB
+MCP_KIT_TEST_DB_URL=mysql://user:pass@127.0.0.1:3306 npm run test:db  # full flow on a throwaway DB
+```
+
+A new test file must match `test/*.test.js` (no DB) or `test/*.dbtest.js`
+(needs `MCP_KIT_TEST_DB_URL`; skipped without it). Any change to OAuth, the
+store or the routers must keep `test/flow.dbtest.js` passing: it is the only
+test of single-use codes, refresh rotation, deactivated users and revocation.
+
+## Releasing
+
+Bump `version`, add a `CHANGELOG.md` entry (call out any new SQL file), tag
+`vX.Y.Z`, push the tag. Projects move by changing the tag in their
+`package.json`.

@@ -1,0 +1,301 @@
+# mcp-connector-kit
+
+Connector واحد (MCP server بعيد مع OAuth 2.1) لأي مشروع Express عنده sessions على السيرفر. نفس الرابط بيشتغل مع **Claude** (Custom Connectors) ومع **ChatGPT** (Apps / Developer mode).
+
+الهدف: كل مشاريعك بتستخدم نفس الكود. أي إصلاح بالـ OAuth أو البروتوكول أو سجل الحركات بينعمل هون مرة وحدة، وكل مشروع بياخده بتحديث رقم النسخة. المشروع نفسه بيكتب بس شغلتين: **ست دوال ربط** و**قائمة الأدوات**.
+
+أصل الكود: الـ connector اللي انبنى بـ `atad_backoffice` (PR 4 و PR 5)، مسحوب ومفصول عن عتاد.
+
+---
+
+## الفكرة باختصار
+
+قاعدتين بيخلّوا النمط آمن وقابل للتكرار:
+
+1. **الـ access token هو نفس session token تبع المشروع.** ما في نظام صلاحيات جديد. المستخدم بيسجّل دخول بصفحة الدخول، وبياخد session عادية، وإيقاف المستخدم أو حذف الـ session بيقطع الـ connector فوراً.
+2. **كل أداة بتستدعي route موجود بالـ API عن طريق loopback HTTP (`ctx.api`)، ومش service ولا القاعدة.** هيك كل الحمايات الموجودة (الأدوار، الصلاحيات، إخفاء التكلفة، حماية الكتابة) بتنطبق تلقائياً، وأي إصلاح بالـ API بيوصل للـ connector بدون ما تلمسه.
+
+النتيجة: اللي بيربط الـ connector ما بيشوف إلا اللي بيشوفه على الشاشة.
+
+### تدفق الطلب
+
+1. الـ client بيطلب `POST /mcp` بدون token، بياخد 401 مع `WWW-Authenticate: Bearer … resource_metadata="…"`.
+2. بيقرأ `/.well-known/oauth-protected-resource/mcp` و `/.well-known/oauth-authorization-server`.
+3. بيسجّل حاله بـ `POST /oauth/register`، وبيفتح `/oauth/authorize` (صفحة الدخول) بالمتصفح.
+4. بعد الدخول بيرجع لـ `redirect_uri?code=…&state=…&iss=…`، وبيبدّل الكود بـ tokens بـ `POST /oauth/token` مع `code_verifier`.
+5. من هون ورايح كل سؤال هو `POST /mcp` مع `Authorization: Bearer <token>`، والأداة بتطلب نفس الـ API من جوّا بنفس الـ token.
+
+---
+
+## شرط مسبق
+
+- **Node 20+**، **Express 4 أو 5**، **zod 4** (`z.toJSONSchema`).
+- **MySQL 8 أو MariaDB 10.6+**، وأي pool بواجهة mysql2: `query(sql, params)` بترجّع `[rows]`.
+- **sessions على السيرفر**: جدول بينفحص بكل طلب. بدونه ما في إلغاء token ولا قطع فوري لموظف موقوف.
+- الـ middleware تبع المشروع لازم يقبل الـ session token كـ `Authorization: Bearer <token>` (عشان `ctx.api`).
+
+---
+
+## التركيب
+
+```bash
+npm install github:nidaldh/mcp-connector-kit#v0.1.0
+```
+
+ثبّت دايماً على tag (`#v0.1.0`)، مش على `main`. التحديث بيكون بتغيير الـ tag بـ `package.json` تبع المشروع.
+
+> الريبو خاص. أي جهاز بيعمل `npm install` (جهازك، الـ CI، أو الـ Docker build على السيرفر) لازم يكون عنده صلاحية قراءة عليه عبر git. إذا ما بدك تتعامل مع هاد، خلّي الريبو public (ما فيه أسرار)، أو استخدم token للقراءة بس بالـ build.
+
+انسخ ملفات الـ migration من `sql/` لمجلد الـ migrations تبع المشروع، باسم بيترتّب بعد جداول الـ users والـ sessions:
+
+- `sql/001_oauth.sql`: الجداول `oauth_clients` و `oauth_codes` و `oauth_refresh_tokens`
+- `sql/002_activity_log.sql`: جدول `mcp_activity_log` (اختياري، إذا السجل شغّال)
+
+`user_id` و `session_id` بالجداول `varchar(64)`، فبيناسبوا أي نوع id (رقم أو uuid).
+
+---
+
+## الربط
+
+```js
+const { createConnector } = require("mcp-connector-kit");
+const tools = require("./src/mcp/tools");   // قائمة الأدوات تبع المشروع
+const hooks = require("./src/mcp/hooks");   // دوال الربط الست
+
+const connector = createConnector({
+  db: pool,
+  hooks,
+  tools,
+  server: {
+    name: "my-app",                 // اسم تقني، بيطلع بـ serverInfo وبالـ realm
+    title: "My App",                // اسم بيشوفه المستخدم
+    version: "1.0.0",
+    instructions: "What the app is, the currency, the time zone, the language to answer in.",
+  },
+  publicOrigin: process.env.PUBLIC_API_ORIGIN,   // https://api.example.com (لازم بالـ production)
+  oauth: { scope: "my-app" },
+  loginPage: { appName: "My App", locale: "ar" }, // أو render خاص فيك (تحت)
+  activity: { resolveUserName: async (id) => (await pool.query("SELECT name FROM users WHERE id = ?", [id]))[0][0]?.name },
+});
+
+app.set("trust proxy", 1);                         // خلف Caddy / Nginx / Cloudflare
+app.use(connector.oauthRouter);                    // على الجذر: /.well-known/* و /oauth/*
+app.use("/mcp", connector.mcpRouter);
+app.use("/api/mcp-activity", requireAdmin, connector.activityRouter); // ما فيه حماية لحاله
+// كل هاد قبل الـ 404 handler
+
+cron.schedule("15 3 * * *", () => connector.purgeExpired());       // تنظيف يومي
+```
+
+### دوال الربط الست (hooks)
+
+كلها `async`. هاي كل اللي الـ package بيعرفه عن المشروع:
+
+| الدالة | بترجّع | وين بتنستخدم |
+|---|---|---|
+| `createSession(userId, { label, ip })` | `{ sessionId, token }` | بعد تبديل الكود وبكل تجديد. `label` هو `"MCP: Claude"`، خزّنه كـ user agent عشان تبين الـ session بقائمة الجلسات. الـ `token` لازم يقبله الـ middleware كـ Bearer |
+| `verifyToken(token)` | `{ user, sessionId, userAgent }` أو `null` | بكل `POST /mcp`. لازم تفحص إن الـ session موجودة وما انتهت وإن المستخدم فعّال. `user.id` إجباري، والباقي بيوصل للأدوات كـ `ctx.user` |
+| `deleteSession(sessionId)` | — | تدوير الـ refresh والإلغاء |
+| `isUserActive(userId)` | `boolean` | قبل كل تجديد |
+| `findSessionIdByToken(token)` | `sessionId` أو `null` | `/oauth/revoke` لما ينبعت access token. الـ package بيلغي بس الـ sessions اللي انعملت لـ connector، وما بيلمس session المتصفح |
+| `checkLogin({ action, fields, ip, req })` | `{ userId }` أو `{ error, step?, notice?, values? }` | `POST /oauth/authorize`. `fields` هي حقول الفورم بدون حقول OAuth. ارمي exception لخطأ سيرفر |
+
+`checkLogin` بترجّع `{ userId }` لما الدخول ينجح. غير هيك الصفحة بترجع تنعرض مع `error` أو `notice`، وبالـ `step` اللي بدك (مثلاً `"otp"` بعد ما تبعت الرمز). كلمة السر والرمز ما بيرجعوا للفورم أبداً (`safeValues`).
+
+### صفحة الدخول
+
+الافتراضية: حقل `identifier` وحقل `password`، و `action=password`. الخيارات: `appName`، و `locale` (`"ar"` أو `"en"`)، و `texts` لتغيير أي جملة، و `identifierType` (`text` أو `email` أو `tel`)، و `style` (CSS).
+
+لدخول بالهاتف و OTP مثل عتاد، اكتب `render` خاص فيك واستخدم أدوات الـ package:
+
+```js
+const { loginPage } = require("mcp-connector-kit");
+const { layout, hiddenFields, clientBox, esc, texts } = loginPage;
+
+function render({ params, clientName, step = "phone", values = {}, error, notice, options }) {
+  const t = texts("ar");
+  const otp = step === "otp";
+  return layout({
+    title: "ربط عتاد", lang: "ar", dir: "rtl",
+    body: `
+      <h1>عتاد</h1>
+      ${clientBox({ clientName, redirectUri: params.redirect_uri, appName: "عتاد", t })}
+      <form method="post" action="/oauth/authorize">
+        ${hiddenFields(params)}
+        <input type="hidden" name="step" value="${otp ? "otp" : "phone"}">
+        <label for="phone">رقم الهاتف</label>
+        <input id="phone" name="phone" type="tel" required value="${esc(values.phone || "")}" ${otp ? "readonly" : ""}>
+        ${otp ? `<label for="code">رمز واتساب</label><input id="code" name="code" inputmode="numeric" required>` : ""}
+        <button name="action" value="${otp ? "verify_otp" : "send_otp"}">${otp ? "تأكيد" : "أرسل الرمز"}</button>
+      </form>
+      ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ""}
+      ${notice ? `<p class="notice" role="status">${esc(notice)}</p>` : ""}`,
+  });
+}
+
+// و checkLogin:
+async function checkLogin({ action, fields }) {
+  if (action === "send_otp") { await sendOtp(fields.phone); return { step: "otp", notice: "أرسلنا الرمز." }; }
+  if (action === "verify_otp") {
+    const userId = await verifyOtp(fields.phone, fields.code);
+    return userId ? { userId } : { step: "otp", error: "الرمز غير صحيح." };
+  }
+  return { error: "طلب غير معروف." };
+}
+```
+
+الصفحة دايماً لازم تبيّن اسم الـ client والـ host اللي رح يروحله الكود (`clientBox`)، لأنه أي حدا بيقدر يسجّل client باسم يختاره.
+
+---
+
+## الأدوات
+
+```js
+const { z } = require("zod");
+const { defineTool, CREATE, UPDATE, clean, idempotencyKey } = require("mcp-connector-kit");
+
+module.exports = [
+  defineTool({
+    name: "whoami",
+    title: "Who am I",
+    description: "The signed-in user: name, role and permissions. Call first if unsure what this user may do.",
+    handler: async (_a, { api }) => api("GET", "/api/auth/me"),
+  }),
+  defineTool({
+    name: "sales_summary",
+    title: "Sales summary",
+    description: "Sales totals for a date range. Admin only.",
+    schema: { startDate: z.string().optional(), endDate: z.string().optional() },
+    handler: async (a, { api }) => api("GET", "/api/reports/sales", { query: clean(a) }),
+  }),
+  defineTool({
+    name: "create_expense",
+    title: "Create expense",
+    description: "WRITES a real expense. State exactly what will be created and get the user's confirmation first.",
+    schema: { amount: z.number().positive(), note: z.string().max(200).optional() },
+    annotations: CREATE,
+    handler: async (a, { api, user }) =>
+      api("POST", "/api/expenses", { body: { ...a, idempotency_key: idempotencyKey("mcp", user.id, [a.amount, a.note]) } }),
+  }),
+];
+```
+
+- `schema` بيصير `z.object(schema).strict()`، فأي حقل زيادة بينرفض. وبيتحوّل لـ JSON Schema بـ `tools/list`.
+- **الـ handler ما بيلمس القاعدة أبداً.** بيستدعي `ctx.api(method, path, { query, body })` بس. هاي بتبعت لـ `http://127.0.0.1:$PORT` (أو `MCP_INTERNAL_API_BASE`) مع نفس الـ Bearer token، وما بتسمح لأي path يطلع برّا هاد الـ origin.
+- `annotations` الافتراضي `READ`. أداة الكتابة لازم تحط `CREATE` أو `UPDATE`، وهاد كمان اللي بيخلّي السجل يعتبرها كتابة.
+- لا تعرّف حقل `reason`. الـ package بيضيفه لكل أداة لحاله (تحت).
+- خطأ الأداة مش خطأ بروتوكول: 403 بترجع نتيجة `isError: true` بنص مثل "Forbidden: …"، عشان النموذج يشرح للمستخدم. النص قابل للتغيير بـ `api.messages`.
+- النتيجة الأطول من 60 ألف حرف بتنقص مع تلميح للنموذج يضيّق الطلب.
+- `idempotencyKey` بيفيد بس إذا الـ route نفسه بيحترم المفتاح. إذا المشروع ما عنده هيك اشي، ابنيه قبل أي أداة إنشاء.
+
+خيارات `api`: `base` (افتراضي `MCP_INTERNAL_API_BASE` أو `http://127.0.0.1:$PORT`)، و `timeoutMs` (افتراضي 130 ثانية، خلّيه أطول من أبطأ كتابة عندك)، و `appName`، و `messages`.
+
+---
+
+## سجل الحركات
+
+مفعّل افتراضياً (`activity: false` بيطفيه). كل تسجيل دخول (`event = 'connect'`) وكل استدعاء أداة (`event = 'tool_call'`)، قراءة أو كتابة، مهما كانت النتيجة (`ok` أو `error` أو `invalid` أو `unknown_tool`)، بينكتب صف بـ `mcp_activity_log` مع المستخدم واسمه، والـ session، والـ client، والأداة، والمدخلات (لحد 4000 حرف)، والمدة، والـ IP. نص النتيجة بينحفظ لأدوات الكتابة بس، لأنه فيه رقم الشي اللي انعمل أو اتغيّر.
+
+**سبب الطلب (`reason`)**: كل أداة بتقبل حقل اختياري `reason` (لحد 500 حرف)، والنموذج بيعبّيه باللي طلبه المستخدم، لأن السيرفر ما بيشوف المحادثة. الـ package بيضيفه للـ schema بـ `tools/list`، وبيشيله من المدخلات قبل الـ schema الـ strict تبع الأداة، وبيضيف جملة للـ instructions بتطلب من النموذج يعبّيه. هاد كلام النموذج، مش نص المحادثة: سياق مش دليل.
+
+- السجل ما بيوقّف الطلب. إذا فشلت الكتابة بالسجل، بينكتب خطأ بالـ console والرد بيروح عادي.
+- بدون foreign key للـ users عن قصد، واسم المستخدم بيننسخ بكل صف (`resolveUserName`).
+- القراءة: `connector.activityRouter` (`GET /?user_id=&tool=&event=&outcome=&writes_only=1&from=&to=&limit=&before_id=`) أو `connector.activity.list(filters)`. **الـ router ما فيه أي فحص صلاحية**، ركّبه خلف حماية الأدمن.
+- ما في حذف تلقائي. إذا بدك: `connector.activity.purgeOlderThan(days)`.
+- مدخلات الأدوات بتنحفظ زي ما هي. إذا في أداة بتاخد معلومات حساسة، لا تخليها تقبلها كنص حر.
+
+---
+
+## OAuth: شو بيعمل الـ package
+
+| Endpoint | المعيار | شو بيعمل |
+|---|---|---|
+| `GET /.well-known/oauth-protected-resource/mcp` | RFC 9728 | مين الـ authorization server |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 | عناوين الـ endpoints، و S256 بس |
+| `POST /oauth/register` | RFC 7591 | تسجيل client عام (`token_endpoint_auth_method: none`) |
+| `GET` و `POST /oauth/authorize` | OAuth 2.1 | صفحة الدخول، وبعد النجاح تحويل مع `code` و `state` و `iss` |
+| `POST /oauth/token` | OAuth 2.1 | `authorization_code` مع PKCE، و `refresh_token` |
+| `POST /oauth/revoke` | RFC 7009 | إلغاء refresh أو access token |
+
+القواعد الأمنية، وكلها مغطاة بالاختبارات:
+
+- PKCE S256 إجباري، والـ plain مرفوض.
+- الـ redirect URI لازم https، أو http على localhost بس (للـ Inspector)، ومطابقة حرفية مع المسجّل، بدون fragment أو credentials.
+- client أو redirect URI غلط = صفحة خطأ ومش redirect، عشان السيرفر ما يصير open redirector.
+- الكود بيعيش 5 دقايق وبينستخدم مرة وحدة. الخطوات اللي بتنستخدم مرة وحدة هي `UPDATE … WHERE used_at IS NULL` والـ `affectedRows` بيحدد مين ربح، فطلبين بنفس اللحظة ما بياخدوا نفس الكود. الكود اللي فشل بالـ PKCE بينحرق.
+- الـ refresh token بيعيش 90 يوم وبيتدوّر بكل استخدام: القديم بينلغى، والـ session تبعه بتنحذف، وبينعمل زوج جديد. وبيرتبط بالـ client اللي أخذه.
+- المستخدم الموقوف بينقطع بأول طلب (`verifyToken`)، والتجديد بينرفض (`isUserActive`).
+- إلغاء access token بيلغي الـ refresh token تبعه، وما بيلمس session متصفح أبداً.
+- منع الـ iframe على صفحة الدخول: `Content-Security-Policy: frame-ancestors 'none'` و `X-Frame-Options: DENY`.
+- Rate limit لكل IP: الدخول 10 بالدقيقة، والتسجيل 10، والـ token ستين، والإلغاء 30. الافتراضي بالذاكرة (replica وحدة). لأكثر من replica مرّر `rateLimit: ({ windowMs, max }) => middleware`.
+- `Cache-Control: no-store` على كل رد فيه tokens.
+- بالقاعدة بس SHA-256 للأكواد والـ refresh tokens.
+
+## بروتوكول MCP
+
+Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، بدون SSE وبدون sessions، فبيشتغل خلف أي proxy أو Cloudflare. الـ methods: `initialize` (بيرجّع نفس الـ protocolVersion إذا مدعوم، وإلا `2025-06-18`)، و `ping`، و `tools/list`، و `tools/call`، و `resources/list` و `resources/templates/list` و `prompts/list` بقوائم فاضية. الـ notifications بتاخد 202. والـ batches مدعومة. `GET` و `DELETE /mcp` بيرجعوا 405.
+
+البروتوكول مكتوب يدوياً بدون `@modelcontextprotocol/sdk`، لأن الـ npm registry كان محجوب ببيئة الجهاز والمشروع ما بياخد مكتبات بدون موافقة. لما تتغيّر المواصفات، التحديث بيصير هون بـ `lib/protocol.js` مرة وحدة.
+
+---
+
+## حدود معروفة، اعرفها قبل ما تستخدمه
+
+- **الـ token مش محصور بالـ connector.** الـ access token هو session كاملة، وبيشتغل على كل الـ API مش بس على الأدوات. الـ scope شكلي، والـ `resource` بيوصل وما بينفحص. إذا تسرّب، بيعطي صلاحيات المستخدم كلها لحد ما تنحذف الـ session.
+- **ما في كشف لإعادة استخدام refresh token.** القديم بعد التدوير بينرفض بس، وما بيلغي الأزواج الجديدة.
+- **الـ annotations تلميح، مش حماية.** Claude و ChatGPT عادةً بيطلبوا تأكيد قبل أداة كتابة، بس هاد قرار الـ client، والمستخدم بيقدر يختار "اسمح دايماً". ونتائج الأدوات فيها نصوص من مصدر خارجي ممكن تحاول توجّه النموذج. خلّي أدوات الكتابة قليلة، وكل وحدة محمية بالـ route نفسه (صلاحية، حدود، idempotency).
+- **جدول `oauth_clients` ما بيتنظّف.** أي حدا بيقدر يسجّل client (10 بالدقيقة لكل IP).
+- **SQL خاص بـ MySQL و MariaDB.** Postgres بده store ثاني بنفس الواجهة (`createOAuthStore`).
+
+---
+
+## الاختبارات
+
+```bash
+npm test                                                     # 40 اختبار بدون قاعدة
+MCP_KIT_TEST_DB_URL=mysql://user:pass@127.0.0.1:3306 npm run test:db
+```
+
+`test/flow.dbtest.js` بيعمل قاعدة مؤقتة وبيحذفها، وبيمشي الرحلة كاملة على قاعدة حقيقية ومشروع وهمي بالذاكرة: تسجيل، دخول غلط وبعدين صح، رفض verifier غلط، كود بينحرق، طلبين بنفس اللحظة على نفس الكود (واحد بس بيربح)، client ثاني ما بيقدر يستخدم الكود، أدوات عبر loopback، أداة كتابة مرفوضة لموظف، السجل مع `reason` واسم المستخدم، تدوير الـ refresh، مستخدم موقوف، الإلغاء بأنواعه، والتنظيف.
+
+## الإعداد والنشر
+
+- `PUBLIC_API_ORIGIN=https://api.example.com`: هاد اللي بيظهر بالـ discovery. بدونه بيننبنى من الطلب، وخلف proxy بده `trust proxy` و `X-Forwarded-Proto`.
+- `MCP_INTERNAL_API_BASE` (اختياري): عنوان الـ loopback.
+- الـ reverse proxy لازم يمرّر `/mcp` و `/oauth/*` و `/.well-known/*` للـ API.
+- بالـ WAF أو Cloudflare bot protection، لا تعمل challenge على هالمسارات. بعد النشر افحص إن `/oauth/authorize` بيرجّع صفحتك مش صفحة Cloudflare.
+- فحص بعد النشر بـ curl:
+  - `curl -s https://api.example.com/.well-known/oauth-authorization-server` → الـ `issuer` صح وبـ https
+  - `curl -si -X POST https://api.example.com/mcp` → 401 مع `WWW-Authenticate: Bearer … resource_metadata="…"`
+  - `curl -si "https://api.example.com/oauth/authorize?client_id=x"` → 400 من صفحتك
+
+الربط:
+
+- **Claude**: Settings ← Connectors ← Add custom connector، حط `https://api.example.com/mcp`، وخلي حقول الـ OAuth فاضية.
+- **ChatGPT**: Settings ← Apps & Connectors ← Advanced ← فعّل Developer mode ← Create، حط الرابط واختار OAuth.
+- محلياً: `npx @modelcontextprotocol/inspector` على `http://localhost:3000/mcp`.
+
+## خطوات تطبيقه على مشروع جديد
+
+1. تأكد إن المشروع عنده sessions على السيرفر، وإن الـ middleware بيقبل Bearer، و zod 4.
+2. `npm install github:nidaldh/mcp-connector-kit#<آخر tag>`، وانسخ ملفات `sql/` للـ migrations.
+3. اكتب `src/mcp/hooks.js` بالدوال الست.
+4. اكتب `src/mcp/tools.js`: ابدأ بـ `whoami` وأداة حالة. أداة لكل route مفيد، وكلها بتستدعي `ctx.api` بس.
+5. لكل أداة كتابة: `CREATE` أو `UPDATE`، ووصف بيبدأ بـ "WRITES … confirm with the user first"، ومفتاح idempotency لأي إنشاء.
+6. اكتب `server.instructions`: شو المشروع، والعملة، والتوقيت، ولغة الرد.
+7. ركّب الـ routers والتنظيف اليومي وشاشة السجل للأدمن.
+8. شغّل اختبارات المشروع، وجرّب الرحلة بحساب أدمن وحساب بصلاحيات أقل.
+9. حط `PUBLIC_API_ORIGIN`، وانشر، وافحص بالـ curl.
+10. اربطه من Claude و ChatGPT واسأل سؤال حقيقي.
+11. ضيف سطر بـ CLAUDE.md المشروع: "MCP connector: `mcp-connector-kit` (github.com/nidaldh/mcp-connector-kit). الأداة بتستدعي route، مش service. أي إصلاح بالـ OAuth أو البروتوكول بينعمل بالـ package، مش هون."
+
+## القاعدة اللي بتحمي التوحيد
+
+أي إصلاح بالـ OAuth أو البروتوكول أو السجل بينعمل **هون بس**، مع اختبار، وبعدين tag جديد، وكل مشروع بيرفع رقم النسخة. أي شي خاص بمشروع بيروح بأدواته أو بدوال الربط تبعه. لا تعدّل نسخة الـ package جوّا `node_modules` تبع مشروع.
+
+### إصدار نسخة
+
+1. `npm test` و `npm run test:db` لازم يمرّوا.
+2. ارفع `version` بـ `package.json` (patch للإصلاح، minor لميزة، major لأي تغيير بيكسر الـ hooks أو الجداول).
+3. سجّل التغيير بـ `CHANGELOG.md`، وإذا في migration جديدة اذكرها.
+4. `git tag v0.1.1 && git push --tags`.
