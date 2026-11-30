@@ -2,14 +2,27 @@
 
 ## 0.2.0 — 2026-11-30
 
-Non-Node hosts (PHP and others) can use the kit as a sidecar.
+Non-Node hosts (PHP and others) can use the kit as a sidecar, and a host hook that fails mid-operation no longer burns a refresh token or drops a revocation.
+
+### Sidecar
 
 - `createHttpHooks({ base, secret, timeoutMs })` returns the six hooks as HTTP calls: `POST <base>/<hookName>` with an `X-MCP-Hook-Secret` header and a JSON body of named arguments; the host answers `200 {"result": ...}`. Every result is validated and a malformed one throws (fail closed). No redirects are followed; errors never carry the secret or a token. Empty arrays and nulls from PHP's `json_encode` are read as "not given", and `false` or `[]` from `verifyToken`/`findSessionIdByToken` mean "no session". Every documented argument key is always sent (null when unknown); ids arrive as strings.
 - `examples/php/McpHooks.php`: framework-free host side of that contract (`hash_equals` secret check, dispatch, envelope). `test/php.test.js` runs it under `php -S` (skipped without php).
 - `examples/sidecar/`: a ready-to-copy sidecar (`server.js`, `tools.js`, `package.json`). It refuses to start without `HOST_API_BASE`, so `ctx.api` never calls the sidecar itself. Its pool runs in UTC (`timezone: "Z"` plus `SET time_zone = '+00:00'` per connection): the store writes expiry times from JS Dates and compares them with `NOW()`, so a sidecar and a MySQL server in different time zones would expire every authorization code on arrival.
 - **Behaviour change:** when `verifyToken` throws, `POST /mcp` now answers `503` with `Retry-After: 5` and no `WWW-Authenticate`, instead of `401`. A host outage no longer tells clients their token is dead. A hook that returns `null` still gets `401`. **Check your `verifyToken`: for a bad, expired or unknown token it must return `null`, never throw.** A host that throws for a bad token now loops on 503 and the client is never told to reconnect.
 - `HOOKS` and `validateHooks` moved to `lib/hooks.js` (still exported from the root). New exports: `createHttpHooks`, `SECRET_HEADER`.
-- No new SQL. No new dependencies.
+
+### Host failures during rotation and revocation
+
+A host hook that fails mid-operation (host deploying, PHP-FPM busy behind `createHttpHooks`, a wrong hook secret) no longer burns a refresh token or turns a revocation into a silent no-op.
+
+- **Refresh rotation:** the token is checked with the guard's own predicates, then `isUserActive` and the new pair (`createSession` + row) run *before* the guarded `UPDATE` that revokes the old token, which stays the single-use commit point. A hook that throws gives `500 server_error` (never `invalid_grant`) and leaves the old refresh token and its access token working, so the client just retries. Of two concurrent rotations exactly one wins; the loser deletes its new row and session. The old session is deleted after the commit, best effort (a failure is logged, the client still gets its new pair).
+- **Behaviour change — `/oauth/revoke`:** a hook or database failure now answers `503 temporarily_unavailable` with `Retry-After: 5` (RFC 7009 §2.2.1) instead of `200`. Each path is ordered so the retry finishes the job even when the host did the work and only its answer was lost: a refresh token's session is deleted before its row is marked revoked (the retry finds the row by hash); an access token's refresh rows are revoked before its session is deleted, and ownership is matched whether or not the row is already revoked. **Check your `findSessionIdByToken`: for a bad or unknown token it must return `null`, never throw,** or revoking garbage now loops on 503.
+- `deleteSession` may be called twice for the same id after a retry: a missing session must be a no-op, not an error.
+- `createOAuthStore` takes an optional `logger` (default `console`); `createConnector` passes its own.
+- `test/flow.dbtest.js` has a second test that swaps each hook for a throwing one.
+
+No new SQL. No new dependencies. Hook signatures and tables unchanged.
 
 ## 0.1.0 — 2026-11-30
 
