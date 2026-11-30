@@ -64,6 +64,7 @@ function createConnector(config) {
     codeTtlMs: oauth.codeTtlMs,
     refreshTtlMs: oauth.refreshTtlMs,
     accessTtlSeconds: oauth.accessTtlSeconds,
+    logger,
   });
 
   const appName = page.appName || server.title || server.name;

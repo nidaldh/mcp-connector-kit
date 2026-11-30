@@ -124,7 +124,8 @@ function fakeHost() {
   return { app, hooks, users, sessions, notes, tools };
 }
 
-test("full connector flow", { skip }, async (t) => {
+/** A throwaway database, the fake host on a random port, and the connector mounted on it. */
+async function startStack() {
   const db = await setupDb();
   const host = fakeHost();
   const server = await new Promise((resolve) => {
@@ -147,6 +148,16 @@ test("full connector flow", { skip }, async (t) => {
   const form = (body) => ({ method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(body).toString() });
   const rpc = (token, method, params, id = 1) =>
     fetch(`${base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) });
+
+  async function stop() {
+    await new Promise((resolve) => server.close(resolve));
+    await db.drop();
+  }
+  return { db, host, base, connector, form, rpc, stop };
+}
+
+test("full connector flow", { skip }, async (t) => {
+  const { db, host, base, connector, form, rpc, stop } = await startStack();
 
   try {
     // ---- register
@@ -263,6 +274,7 @@ test("full connector flow", { skip }, async (t) => {
     const refresh = (rt, cid = client.client_id) => fetch(`${base}/oauth/token`, form({ grant_type: "refresh_token", refresh_token: rt, client_id: cid }));
     const wrongClient = await refresh(tokens.refresh_token, other.client_id);
     assert.equal(wrongClient.status, 400);
+    assert.equal((await rpc(tokens.access_token, "ping")).status, 200, "another client's refresh attempt touches nothing");
     const rotated = await (await refresh(tokens.refresh_token)).json();
     assert.ok(rotated.access_token && rotated.access_token !== tokens.access_token);
     assert.equal((await rpc(tokens.access_token, "ping")).status, 401, "old access token's session is gone");
@@ -303,7 +315,128 @@ test("full connector flow", { skip }, async (t) => {
     assert.equal(Number(live), 1, "only the newest login's refresh token is left");
     assert.equal((await rpc(keep.access_token, "ping")).status, 200);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
-    await db.drop();
+    await stop();
+  }
+});
+
+// The host failing mid-operation (deploying, PHP-FPM busy behind
+// createHttpHooks, a wrong hook secret) must never burn a refresh token or
+// turn a revocation into a silent no-op. Hooks are swapped for throwing ones
+// one step at a time.
+test("a failing host never burns a refresh token or drops a revocation", { skip }, async () => {
+  const { db, host, base, form, rpc, stop } = await startStack();
+  const real = { ...host.hooks };
+  const hostDown = (name, { times = Infinity } = {}) => {
+    let left = times;
+    host.hooks[name] = async (...args) => {
+      if (left-- > 0) throw new Error(`host down (${name})`);
+      return real[name](...args);
+    };
+  };
+  const restore = () => Object.assign(host.hooks, real);
+  const liveRefreshRows = async () => {
+    const [[{ n }]] = await db.pool.query("SELECT COUNT(*) AS n FROM oauth_refresh_tokens WHERE revoked_at IS NULL");
+    return Number(n);
+  };
+
+  try {
+    const client = await (await fetch(`${base}/oauth/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["https://claude.ai/api/mcp/auth_callback"], client_name: "Claude" }) })).json();
+    const verifier = crypto.randomBytes(48).toString("base64url");
+    const authParams = {
+      client_id: client.client_id,
+      redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+      response_type: "code",
+      state: "st",
+      code_challenge: challengeFor(verifier),
+      code_challenge_method: "S256",
+    };
+    async function connect() {
+      const ok = await fetch(`${base}/oauth/authorize`, form({ ...authParams, identifier: "Owner", password: "right-pw", action: "password" }));
+      const code = new URL(ok.headers.get("location")).searchParams.get("code");
+      const res = await fetch(`${base}/oauth/token`, form({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: client.client_id, redirect_uri: authParams.redirect_uri }));
+      assert.equal(res.status, 200);
+      return res.json();
+    }
+    const refresh = (rt) => fetch(`${base}/oauth/token`, form({ grant_type: "refresh_token", refresh_token: rt, client_id: client.client_id }));
+    const revoke = (token) => fetch(`${base}/oauth/revoke`, form({ token }));
+
+    // ---- rotation: createSession throws → a server error, never invalid_grant, and the token still works
+    const a = await connect();
+    hostDown("createSession", { times: 1 });
+    const failed = await refresh(a.refresh_token);
+    assert.equal(failed.status, 500);
+    assert.equal((await failed.json()).error, "server_error");
+    assert.equal((await rpc(a.access_token, "ping")).status, 200, "a failed rotation leaves the current access token alone");
+    assert.equal(host.sessions.size, 1, "no session was left behind");
+    const a2res = await refresh(a.refresh_token);
+    assert.equal(a2res.status, 200, "the same refresh token works once the host is back");
+    const a2 = await a2res.json();
+    assert.equal((await rpc(a2.access_token, "ping")).status, 200);
+    assert.equal((await rpc(a.access_token, "ping")).status, 401, "a successful rotation still ends the old session");
+    assert.equal((await refresh(a.refresh_token)).status, 400, "and the old refresh token is still single use");
+
+    // ---- rotation: isUserActive throws → same
+    hostDown("isUserActive", { times: 1 });
+    assert.equal((await refresh(a2.refresh_token)).status, 500);
+    assert.equal((await rpc(a2.access_token, "ping")).status, 200);
+    const a3 = await (await refresh(a2.refresh_token)).json();
+    assert.equal((await rpc(a3.access_token, "ping")).status, 200);
+    assert.equal(host.sessions.size, 1);
+
+    // ---- rotation: deleting the old session fails after the new pair is committed → the client still gets it
+    hostDown("deleteSession", { times: 1 });
+    const a4res = await refresh(a3.refresh_token);
+    assert.equal(a4res.status, 200, "a failure after the commit point must not lose the new pair");
+    const a4 = await a4res.json();
+    assert.equal((await rpc(a4.access_token, "ping")).status, 200);
+    assert.equal((await refresh(a3.refresh_token)).status, 400);
+    restore();
+
+    // ---- two concurrent rotations of one token: exactly one wins, the loser leaves nothing behind
+    const sessionsBefore = host.sessions.size;
+    const race = await Promise.all([refresh(a4.refresh_token), refresh(a4.refresh_token)]);
+    assert.deepEqual(race.map((r) => r.status).sort(), [200, 400]);
+    const winner = await race.find((r) => r.status === 200).json();
+    assert.equal((await rpc(winner.access_token, "ping")).status, 200);
+    assert.equal((await rpc(a4.access_token, "ping")).status, 401);
+    assert.equal(host.sessions.size, sessionsBefore, "the loser's new session was removed");
+    assert.equal(await liveRefreshRows(), 1, "only the winner's refresh token is live");
+
+    // ---- revoking an access token with findSessionIdByToken down → 503, and the retry works
+    hostDown("findSessionIdByToken");
+    const r1 = await revoke(winner.access_token);
+    assert.equal(r1.status, 503, "RFC 7009: the client must assume the token still exists");
+    assert.ok(r1.headers.get("retry-after"));
+    assert.equal((await rpc(winner.access_token, "ping")).status, 200);
+    restore();
+    assert.equal((await revoke(winner.access_token)).status, 200);
+    assert.equal((await rpc(winner.access_token, "ping")).status, 401);
+    assert.equal((await refresh(winner.refresh_token)).status, 400);
+
+    // ---- revoking an access token with deleteSession down → 503, and the retry still ends the session
+    const b = await connect();
+    hostDown("deleteSession");
+    assert.equal((await revoke(b.access_token)).status, 503);
+    assert.equal((await rpc(b.access_token, "ping")).status, 200);
+    restore();
+    assert.equal((await revoke(b.access_token)).status, 200);
+    assert.equal((await rpc(b.access_token, "ping")).status, 401, "the retry ended the session");
+    assert.equal((await refresh(b.refresh_token)).status, 400);
+
+    // ---- revoking a refresh token with deleteSession down → 503, and the retry still ends the session
+    const c = await connect();
+    hostDown("deleteSession");
+    assert.equal((await revoke(c.refresh_token)).status, 503);
+    assert.equal((await rpc(c.access_token, "ping")).status, 200);
+    restore();
+    assert.equal((await revoke(c.refresh_token)).status, 200);
+    assert.equal((await rpc(c.access_token, "ping")).status, 401, "the retry ended the session");
+    assert.equal((await refresh(c.refresh_token)).status, 400);
+
+    // ---- an unknown token is still not an error
+    assert.equal((await revoke("garbage")).status, 200);
+  } finally {
+    restore();
+    await stop();
   }
 });
