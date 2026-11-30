@@ -423,6 +423,18 @@ test("a failing host never burns a refresh token or drops a revocation", { skip 
     assert.equal((await rpc(b.access_token, "ping")).status, 401, "the retry ended the session");
     assert.equal((await refresh(b.refresh_token)).status, 400);
 
+    // ---- deleteSession does its work and then fails (a timeout after the host finished) → the retry still kills the refresh token
+    const d = await connect();
+    host.hooks.deleteSession = async (id) => {
+      await real.deleteSession(id);
+      throw new Error("host timed out after deleting");
+    };
+    assert.equal((await revoke(d.access_token)).status, 503);
+    restore();
+    assert.equal((await revoke(d.access_token)).status, 200);
+    assert.equal((await rpc(d.access_token, "ping")).status, 401);
+    assert.equal((await refresh(d.refresh_token)).status, 400, "a half-done revocation still revoked the refresh token");
+
     // ---- revoking a refresh token with deleteSession down → 503, and the retry still ends the session
     const c = await connect();
     hostDown("deleteSession");
@@ -432,6 +444,18 @@ test("a failing host never burns a refresh token or drops a revocation", { skip 
     assert.equal((await revoke(c.refresh_token)).status, 200);
     assert.equal((await rpc(c.access_token, "ping")).status, 401, "the retry ended the session");
     assert.equal((await refresh(c.refresh_token)).status, 400);
+
+    // ---- same half-done failure on a refresh token
+    const e = await connect();
+    host.hooks.deleteSession = async (id) => {
+      await real.deleteSession(id);
+      throw new Error("host timed out after deleting");
+    };
+    assert.equal((await revoke(e.refresh_token)).status, 503);
+    restore();
+    assert.equal((await revoke(e.refresh_token)).status, 200);
+    assert.equal((await rpc(e.access_token, "ping")).status, 401);
+    assert.equal((await refresh(e.refresh_token)).status, 400);
 
     // ---- an unknown token is still not an error
     assert.equal((await revoke("garbage")).status, 200);
