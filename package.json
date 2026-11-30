@@ -1,9 +1,9 @@
 {
   "name": "mcp-connector-kit",
-  "version": "0.1.0",
-  "description": "One remote MCP connector (OAuth 2.1 + Streamable HTTP) for Express apps with server-side sessions, shared across projects.",
+  "version": "0.2.0",
+  "description": "One remote MCP connector (OAuth 2.1 + Streamable HTTP) for Express apps with server-side sessions, or beside a non-Node app as a sidecar, shared across projects.",
   "main": "index.js",
-  "files": ["index.js", "lib/", "sql/", "README.md"],
+  "files": ["index.js", "lib/", "sql/", "examples/", "README.md"],
   "scripts": {
     "test": "node --test test/*.test.js",
     "test:db": "node --test --test-concurrency=1 test/*.dbtest.js"
