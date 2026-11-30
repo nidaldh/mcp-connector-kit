@@ -298,4 +298,4 @@ MCP_KIT_TEST_DB_URL=mysql://user:pass@127.0.0.1:3306 npm run test:db
 1. `npm test` و `npm run test:db` لازم يمرّوا.
 2. ارفع `version` بـ `package.json` (patch للإصلاح، minor لميزة، major لأي تغيير بيكسر الـ hooks أو الجداول).
 3. سجّل التغيير بـ `CHANGELOG.md`، وإذا في migration جديدة اذكرها.
-4. `git tag v0.1.1 && git push --tags`.
+4. ادمج لـ `main`، وبعدين اعمل الـ tag من https://github.com/nidaldh/mcp-connector-kit/releases/new (Choose a tag ← `v0.1.1` ← Create new tag ← Publish). جلسات Claude السحابية ما بتقدر تدفع tags، فهاي الخطوة إلك. لحد ما ينعمل الـ tag، المشروع بيقدر يثبّت على commit: `github:nidaldh/mcp-connector-kit#<sha>`.

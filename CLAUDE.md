@@ -33,6 +33,8 @@ test of single-use codes, refresh rotation, deactivated users and revocation.
 
 ## Releasing
 
-Bump `version`, add a `CHANGELOG.md` entry (call out any new SQL file), tag
-`vX.Y.Z`, push the tag. Projects move by changing the tag in their
-`package.json`.
+Bump `version`, add a `CHANGELOG.md` entry (call out any new SQL file), get
+it merged to `main`, then ask Nidal to create the `vX.Y.Z` tag on the GitHub
+releases page: cloud Claude sessions cannot push tags (the git proxy drops
+them and the refs API is read-only). Projects move by changing the tag (or a
+commit sha until the tag exists) in their `package.json`.
