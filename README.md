@@ -95,9 +95,9 @@ cron.schedule("15 3 * * *", () => connector.purgeExpired());       // تنظيف
 |---|---|---|
 | `createSession(userId, { label, ip })` | `{ sessionId, token }` | بعد تبديل الكود وبكل تجديد. `label` هو `"MCP: Claude"`، خزّنه كـ user agent عشان تبين الـ session بقائمة الجلسات. الـ `token` لازم يقبله الـ middleware كـ Bearer |
 | `verifyToken(token)` | `{ user, sessionId, userAgent }` أو `null` | بكل `POST /mcp`. لازم تفحص إن الـ session موجودة وما انتهت وإن المستخدم فعّال. `user.id` إجباري، والباقي بيوصل للأدوات كـ `ctx.user` |
-| `deleteSession(sessionId)` | — | تدوير الـ refresh والإلغاء |
+| `deleteSession(sessionId)` | — | تدوير الـ refresh والإلغاء. ممكن تنستدعى مرتين لنفس الـ id (إعادة محاولة بعد فشل)، فـ session مش موجودة لازم تكون no-op مش exception |
 | `isUserActive(userId)` | `boolean` | قبل كل تجديد |
-| `findSessionIdByToken(token)` | `sessionId` أو `null` | `/oauth/revoke` لما ينبعت access token. الـ package بيلغي بس الـ sessions اللي انعملت لـ connector، وما بيلمس session المتصفح |
+| `findSessionIdByToken(token)` | `sessionId` أو `null` | `/oauth/revoke` لما ينبعت access token. الـ package بيلغي بس الـ sessions اللي انعملت لـ connector، وما بيلمس session المتصفح. لـ token غلط أو مش معروف رجّع `null` وما ترمي: الـ exception معناها المشروع واقع، والرد 503 |
 | `checkLogin({ action, fields, ip, req })` | `{ userId }` أو `{ error, step?, notice?, values? }` | `POST /oauth/authorize`. `fields` هي حقول الفورم بدون حقول OAuth. ارمي exception لخطأ سيرفر |
 
 `checkLogin` بترجّع `{ userId }` لما الدخول ينجح. غير هيك الصفحة بترجع تنعرض مع `error` أو `notice`، وبالـ `step` اللي بدك (مثلاً `"otp"` بعد ما تبعت الرمز). كلمة السر والرمز ما بيرجعوا للفورم أبداً (`safeValues`).
@@ -215,7 +215,7 @@ module.exports = [
 | `POST /oauth/register` | RFC 7591 | تسجيل client عام (`token_endpoint_auth_method: none`) |
 | `GET` و `POST /oauth/authorize` | OAuth 2.1 | صفحة الدخول، وبعد النجاح تحويل مع `code` و `state` و `iss` |
 | `POST /oauth/token` | OAuth 2.1 | `authorization_code` مع PKCE، و `refresh_token` |
-| `POST /oauth/revoke` | RFC 7009 | إلغاء refresh أو access token |
+| `POST /oauth/revoke` | RFC 7009 | إلغاء refresh أو access token. إذا المشروع ما رد (hook رمت exception) الرد 503 مع `Retry-After`، والـ client بيعيد المحاولة |
 
 القواعد الأمنية، وكلها مغطاة بالاختبارات:
 
@@ -224,6 +224,8 @@ module.exports = [
 - client أو redirect URI غلط = صفحة خطأ ومش redirect، عشان السيرفر ما يصير open redirector.
 - الكود بيعيش 5 دقايق وبينستخدم مرة وحدة. الخطوات اللي بتنستخدم مرة وحدة هي `UPDATE … WHERE used_at IS NULL` والـ `affectedRows` بيحدد مين ربح، فطلبين بنفس اللحظة ما بياخدوا نفس الكود. الكود اللي فشل بالـ PKCE بينحرق.
 - الـ refresh token بيعيش 90 يوم وبيتدوّر بكل استخدام: القديم بينلغى، والـ session تبعه بتنحذف، وبينعمل زوج جديد. وبيرتبط بالـ client اللي أخذه.
+- التدوير ما بيحرق الـ token إذا المشروع فشل بالنص. الزوج الجديد بينعمل أول (`isUserActive` ثم `createSession`)، وإلغاء القديم بالـ `UPDATE` المحروس هو آخر خطوة. إذا hook رمت exception الرد 500 `server_error` والـ refresh token والـ access token القديمين بضلوا شغّالين. طلبين تجديد بنفس اللحظة: واحد بيربح، والثاني بيحذف الزوج اللي عمله.
+- الإلغاء ما بيرد 200 إلا لما يخلص. الـ session بتنحذف قبل ما الـ token ينعلّم ملغي، فإذا فشل الحذف الرد 503 والـ token لسا حي، وإعادة المحاولة بتكمّل.
 - المستخدم الموقوف بينقطع بأول طلب (`verifyToken`)، والتجديد بينرفض (`isUserActive`).
 - إلغاء access token بيلغي الـ refresh token تبعه، وما بيلمس session متصفح أبداً.
 - منع الـ iframe على صفحة الدخول: `Content-Security-Policy: frame-ancestors 'none'` و `X-Frame-Options: DENY`.
@@ -245,6 +247,7 @@ Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، ب�
 - **ما في كشف لإعادة استخدام refresh token.** القديم بعد التدوير بينرفض بس، وما بيلغي الأزواج الجديدة.
 - **الـ annotations تلميح، مش حماية.** Claude و ChatGPT عادةً بيطلبوا تأكيد قبل أداة كتابة، بس هاد قرار الـ client، والمستخدم بيقدر يختار "اسمح دايماً". ونتائج الأدوات فيها نصوص من مصدر خارجي ممكن تحاول توجّه النموذج. خلّي أدوات الكتابة قليلة، وكل وحدة محمية بالـ route نفسه (صلاحية، حدود، idempotency).
 - **جدول `oauth_clients` ما بيتنظّف.** أي حدا بيقدر يسجّل client (10 بالدقيقة لكل IP).
+- **التدوير مش ذرّي مع المشروع بالكامل.** إذا `createSession` انتهى وقتها بس المشروع عمل الـ session فعلاً، بتضل session يتيمة ما حدا معه الـ token تبعها (بتبين بقائمة الجلسات لحد ما تنتهي). وحذف الـ session القديمة بعد التدوير محاولة وحدة: إذا فشل بهديك اللحظة، الـ access token القديم بضل شغّال لحد ما المشروع ينهي الـ session. الحل الكامل بده idempotency key بـ `createSession`، وهاد تغيير بتوقيع الـ hook (major).
 - **SQL خاص بـ MySQL و MariaDB.** Postgres بده store ثاني بنفس الواجهة (`createOAuthStore`).
 
 ---
