@@ -39,7 +39,7 @@ const { createHttpHooks, SECRET_HEADER } = require("./lib/httpHooks");
  * @param {object} [config.loginPage]          { appName, locale, texts, identifierType, style, render }
  * @param {object} [config.api]                { base, timeoutMs, appName, messages }
  * @param {object} [config.idempotency]       { header, prefix, separator } for a write tool's automatic key
- * @param {object|false} [config.activity]     { resolveUserName } or false to turn the log off
+ * @param {object|false} [config.activity]     { resolveUserName, redact } or false to turn the log off
  * @param {Function} [config.rateLimit]        ({ windowMs, max }) => middleware
  * @param {string} [config.mcpPath]            where the host mounts mcpRouter (default "/mcp")
  * @param {object} [config.logger]             default console
@@ -54,6 +54,7 @@ function createConnector(config) {
   const rateLimit = config.rateLimit || memoryRateLimit;
   const activityOn = config.activity !== false;
   const activityStore = activityOn ? createActivityStore({ db, resolveUserName: (config.activity || {}).resolveUserName, logger }) : null;
+  const redaction = activityOn ? { ...activity.redactionConfig((config.activity || {}).redact), logger } : null;
 
   const store = createOAuthStore({
     db,
@@ -93,7 +94,7 @@ function createConnector(config) {
     logger,
     onToolCall: async (call, who) => {
       logger.log(`[mcp] user=${who.userId} tools/call ${call.name} ${call.outcome} ${call.durationMs}ms`);
-      if (activityStore) await activityStore.recordSafe(activity.buildToolCallEntry(call, who));
+      if (activityStore) await activityStore.recordSafe(activity.buildToolCallEntry(call, who, redaction));
     },
   });
 

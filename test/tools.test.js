@@ -95,3 +95,10 @@ test("which tools get a key: creates by default, never reads, updates only when 
   assert.equal(usesIdempotencyKey(mk({ annotations: CREATE, idempotency: false })), false);
   assert.throws(() => mk({ idempotency: "yes" }), /idempotency/);
 });
+
+test("defineTool keeps a tool's redaction rules and refuses malformed ones", () => {
+  const t = defineTool({ name: "t", description: "d", handler: noop, redact: ["pin"] });
+  assert.deepEqual(t.redact, ["pin"]);
+  assert.equal("redact" in defineTool({ name: "t", description: "d", handler: noop }), false);
+  assert.throws(() => defineTool({ name: "t", description: "d", handler: noop, redact: "pin" }), /redact/);
+});
