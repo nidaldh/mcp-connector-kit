@@ -268,3 +268,38 @@ test("the per-hook argument and result tables cover exactly HOOKS", () => {
   assert.deepEqual(Object.keys(ARGS).sort(), [...HOOKS].sort());
   assert.deepEqual(Object.keys(RESULT).sort(), [...HOOKS].sort());
 });
+
+// ---- optional hooks ---------------------------------------------------------
+
+test("an optional hook is only there when asked for, and an unknown name is refused", () => {
+  const { OPTIONAL_HOOKS } = require("..");
+  assert.deepEqual([...OPTIONAL_HOOKS].sort(), ["authorizeActivityAccess", "tokensValidAfter"]);
+  const hooks = createHttpHooks({ base: "http://127.0.0.1:1/h", secret: SECRET, optional: ["tokensValidAfter"] });
+  assert.deepEqual(Object.keys(hooks).sort(), [...HOOKS, "tokensValidAfter"].sort());
+  assert.throws(() => createHttpHooks({ base: "http://127.0.0.1:1/h", secret: SECRET, optional: ["nope"] }), /optional/);
+  assert.throws(() => createHttpHooks({ base: "http://127.0.0.1:1/h", secret: SECRET, optional: "tokensValidAfter" }), /optional/);
+  const { OPTIONAL_ARGS, OPTIONAL_RESULT } = require("../lib/httpHooks");
+  assert.deepEqual(Object.keys(OPTIONAL_ARGS).sort(), [...OPTIONAL_HOOKS].sort());
+  assert.deepEqual(Object.keys(OPTIONAL_RESULT).sort(), [...OPTIONAL_HOOKS].sort());
+});
+
+test("tokensValidAfter over HTTP: epoch seconds, an ISO time with a zone or nothing; a unit mistake fails closed", async () => {
+  let answer;
+  await withHost(() => ok(answer), async (base, seen) => {
+    const hooks = createHttpHooks({ base, secret: SECRET, optional: ["tokensValidAfter"] });
+    answer = 1_800_000_000;
+    assert.equal(await hooks.tokensValidAfter("5"), 1_800_000_000);
+    assert.deepEqual(seen[0].body, { userId: "5" });
+    assert.equal(seen[0].path, "/internal/mcp-hooks/tokensValidAfter");
+    answer = "2027-01-15T08:00:00Z";
+    assert.equal(await hooks.tokensValidAfter("5"), "2027-01-15T08:00:00Z");
+    for (const nothing of [null, false, []]) {
+      answer = nothing;
+      assert.equal(await hooks.tokensValidAfter("5"), null);
+    }
+    for (const bad of [1_800_000_000_000, 0, "2027-01-15 08:00:00", "soon", true, { at: 1 }]) {
+      answer = bad;
+      await assert.rejects(hooks.tokensValidAfter("5"), /hook tokensValidAfter failed: unexpected result/, JSON.stringify(bad));
+    }
+  });
+});

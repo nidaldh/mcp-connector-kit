@@ -106,7 +106,7 @@ test("batches return only request responses", async () => {
 });
 
 test("every tools/call is reported to onToolCall with its outcome, and a failing reporter changes nothing", async () => {
-  const write = { ...echo, name: "write_echo", annotations: { readOnlyHint: false } };
+  const write = { ...echo, name: "write_echo", annotations: { readOnlyHint: false }, redact: ["n"] };
   const tools = [echo, boom, write];
   const ctx = { user: { id: 9 } };
   const seen = [];
@@ -131,6 +131,10 @@ test("every tools/call is reported to onToolCall with its outcome, and a failing
   );
   assert.deepEqual(seen[1].args, { n: 2 });
   assert.equal(seen[2].text, "Forbidden: nope");
+  // the raw value and the tool's redaction rules travel with the report, for the activity log
+  assert.deepEqual(seen[1].value, { n: 2, user: 9 });
+  assert.equal(seen[2].value, undefined);
+  assert.deepEqual(seen.map((c) => c.redact), [undefined, ["n"], undefined, undefined, undefined]);
   assert.ok(seen.every((c) => Number.isFinite(c.durationMs)));
 
   // A reporter that throws must not turn a good answer into an error.

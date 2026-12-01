@@ -25,20 +25,22 @@ const loginPage = require("./lib/loginPage");
 const { makeApi, toolError } = require("./lib/apiClient");
 const { memoryRateLimit } = require("./lib/rateLimit");
 
-const { HOOKS, validateHooks } = require("./lib/hooks");
+const { HOOKS, OPTIONAL_HOOKS, validateHooks } = require("./lib/hooks");
+const { createInternalRouter } = require("./lib/internalRouter");
 const { createHttpHooks, SECRET_HEADER } = require("./lib/httpHooks");
 
 /**
  * @param {object} config
  * @param {{query: Function}} config.db        mysql2-style pool
- * @param {object} config.hooks                the six host functions (README "Hooks")
+ * @param {object} config.hooks                the six host functions, plus the optional ones (README "Hooks")
  * @param {Array}  config.tools                built with defineTool()
  * @param {object} config.server               { name, title, version, instructions }
  * @param {string} [config.publicOrigin]       e.g. process.env.PUBLIC_API_ORIGIN; set it in production
  * @param {object} [config.oauth]              { scope, resourceName, accessTtlSeconds, refreshTtlMs, codeTtlMs }
  * @param {object} [config.loginPage]          { appName, locale, texts, identifierType, style, render }
  * @param {object} [config.api]                { base, timeoutMs, appName, messages }
- * @param {object|false} [config.activity]     { resolveUserName } or false to turn the log off
+ * @param {object} [config.idempotency]       { header, prefix, separator } for a write tool's automatic key
+ * @param {object|false} [config.activity]     { resolveUserName, redact } or false to turn the log off
  * @param {Function} [config.rateLimit]        ({ windowMs, max }) => middleware
  * @param {string} [config.mcpPath]            where the host mounts mcpRouter (default "/mcp")
  * @param {object} [config.logger]             default console
@@ -53,6 +55,7 @@ function createConnector(config) {
   const rateLimit = config.rateLimit || memoryRateLimit;
   const activityOn = config.activity !== false;
   const activityStore = activityOn ? createActivityStore({ db, resolveUserName: (config.activity || {}).resolveUserName, logger }) : null;
+  const redaction = activityOn ? { ...activity.redactionConfig((config.activity || {}).redact), logger } : null;
 
   const store = createOAuthStore({
     db,
@@ -85,23 +88,57 @@ function createConnector(config) {
     serverInfo: { name: server.name, ...(server.title ? { title: server.title } : {}), version: server.version || "1.0.0" },
     instructions,
     api: { appName, ...api },
+    idempotency: config.idempotency,
     publicOrigin,
     mcpPath,
     realm: server.name,
     logger,
     onToolCall: async (call, who) => {
       logger.log(`[mcp] user=${who.userId} tools/call ${call.name} ${call.outcome} ${call.durationMs}ms`);
-      if (activityStore) await activityStore.recordSafe(activity.buildToolCallEntry(call, who));
+      if (activityStore) await activityStore.recordSafe(activity.buildToolCallEntry(call, who, redaction));
     },
   });
+
+  // Built on first read: a host that never mounts it needs no hook for it.
+  let activityRouter;
+  function getActivityRouter() {
+    if (!activityStore) return null;
+    if (activityRouter) return activityRouter;
+    if (typeof hooks.authorizeActivityAccess !== "function") {
+      throw new Error(
+        "mcp-connector-kit: activityRouter needs hooks.authorizeActivityAccess(req). There is no open activity router: the hook decides who may read the log (README, activity log).",
+      );
+    }
+    activityRouter = activityStore.router({ authorize: (req) => hooks.authorizeActivityAccess(req) });
+    return activityRouter;
+  }
 
   return {
     oauthRouter,
     mcpRouter,
-    /** Mount behind your admin guard; null when the activity log is off. */
-    activityRouter: activityStore ? activityStore.router() : null,
+    /**
+     * The activity log as JSON; null when the log is off. It authorizes every
+     * request through hooks.authorizeActivityAccess and pins a non-admin to
+     * their own rows. Reading this without that hook throws: mounting an
+     * unprotected log is refused at startup.
+     */
+    get activityRouter() {
+      return getActivityRouter();
+    },
     activity: activityStore,
     store,
+    /**
+     * Ends every connector grant of one user (refresh tokens, unused codes
+     * and their sessions). Call it on a password change, a deactivation and
+     * "log out everywhere". Throws if the database or a hook fails: call again.
+     */
+    revokeUser: (userId, opts) => store.revokeUser(userId, opts),
+    /**
+     * For a host that is not this process: POST <mount>/revokeUser with the
+     * hook secret (lib/internalRouter.js). Mount it on a path the reverse
+     * proxy does not route.
+     */
+    internalRouter: (opts = {}) => createInternalRouter({ store, logger, ...opts }),
     /** Run daily: deletes expired codes and dead refresh tokens. */
     purgeExpired: (opts) => store.purgeExpired(opts),
   };
@@ -110,7 +147,9 @@ function createConnector(config) {
 module.exports = {
   createConnector,
   HOOKS,
+  OPTIONAL_HOOKS,
   validateHooks,
+  createInternalRouter,
   createHttpHooks,
   SECRET_HEADER,
   defineTool: tools.defineTool,

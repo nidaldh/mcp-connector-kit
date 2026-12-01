@@ -81,10 +81,15 @@ const connector = createConnector({
 app.set("trust proxy", 1);                         // خلف Caddy / Nginx / Cloudflare
 app.use(connector.oauthRouter);                    // على الجذر: /.well-known/* و /oauth/*
 app.use("/mcp", connector.mcpRouter);
-app.use("/api/mcp-activity", requireAdmin, connector.activityRouter); // ما فيه حماية لحاله
+// شاشة السجل: الـ router بيفحص كل طلب بـ hooks.authorizeActivityAccess (قسم "مين بيشوف السجل").
+// بدون هالدالة قراءة connector.activityRouter بترمي خطأ، يعني السيرفر ما بيقوم.
+app.use("/api/mcp-activity", connector.activityRouter);
 // كل هاد قبل الـ 404 handler
 
 cron.schedule("15 3 * * *", () => connector.purgeExpired());       // تنظيف يومي
+
+// وين ما المشروع بيغيّر كلمة السر، أو بيوقّف مستخدم، أو بيعمل "خروج من كل الأجهزة":
+await connector.revokeUser(userId);                                // بيقطع كل connectors هالمستخدم
 ```
 
 ### دوال الربط الست (hooks)
@@ -101,6 +106,17 @@ cron.schedule("15 3 * * *", () => connector.purgeExpired());       // تنظيف
 | `checkLogin({ action, fields, ip, req })` | `{ userId }` أو `{ error, step?, notice?, values? }` | `POST /oauth/authorize`. `fields` هي حقول الفورم بدون حقول OAuth. ارمي exception لخطأ سيرفر |
 
 `checkLogin` بترجّع `{ userId }` لما الدخول ينجح. غير هيك الصفحة بترجع تنعرض مع `error` أو `notice`، وبالـ `step` اللي بدك (مثلاً `"otp"` بعد ما تبعت الرمز). كلمة السر والرمز ما بيرجعوا للفورم أبداً (`safeValues`).
+
+### دوال اختيارية
+
+الست فوق إجباريات. هدول اختياريات، والـ package بيشتغل بدونهم (بس `authorizeActivityAccess` شرط لتركيب `activityRouter`):
+
+| الدالة | بترجّع | وين بتنستخدم |
+|---|---|---|
+| `tokensValidAfter(userId)` | `null`، أو `Date`، أو epoch **بالثواني**، أو نص ISO 8601 **مع timezone** | بكل تجديد وبكل تبديل كود. أي grant انعمل بهديك الثانية أو قبلها بينرفض (`invalid_grant`) والـ session تبعته بتنحذف. رجّع وقت آخر تغيير لكلمة السر أو آخر "خروج من كل الأجهزة"، و `null` إذا ما في. `userId` بيوصل نص |
+| `authorizeActivityAccess(req)` | `{ scope: "all" }` (أو `true`)، أو `{ scope: "own", userId }`، أو `null` | بكل طلب على `connector.activityRouter`. التفاصيل بقسم سجل الحركات |
+
+`tokensValidAfter` بتفشل مسكّرة: رقم بالميلي ثانية، أو `0`، أو وقت بدون timezone (`"2027-01-15 08:00:00"`) بيرمي خطأ والرد 500 `server_error` والـ token بضل زي ما هو، لأنه الغلط بالوحدة يا بيرفض الكل يا ما بيرفض حدا. المقارنة بتصير مع `created_at` تبع الصف بساعة القاعدة، فخلّي الوقت اللي بترجّعه من نفس الساعة (مثلاً عمود `password_changed_at` بينكتب بـ `NOW()`).
 
 ### صفحة الدخول
 
@@ -190,12 +206,46 @@ const connector = createConnector({
 | `findSessionIdByToken` | `{token}` | الـ session id أو `null` (و `false` أو `[]` بيعتبروا `null`). لـ token غلط رجّع `null` وما ترمي، وإلا الإلغاء بيرد 503 |
 | `checkLogin` | `{action, fields, ip, userAgent}` | `{userId}` أو `{error, step, notice, values}`. و `null` أو `false` أو `[]` بيعتبروا `{}`: دخول غلط، زي ما الـ hook بـ Node بترجّع `null` |
 
+الدوال الاختيارية ما بتننادى إلا إذا طلبتها: `createHttpHooks({ base, secret, optional: ["tokensValidAfter", "authorizeActivityAccess"] })`. بدون `optional` الـ sidecar ما بيعرف عنهم، وهيك مشروع ما عنده الـ endpoint ما بينكسر تجديده.
+
+| الـ hook الاختياري | الـ body | `result` |
+|---|---|---|
+| `tokensValidAfter` | `{userId}` | epoch بالثواني (`$dt->getTimestamp()`)، أو نص ISO مع timezone (`$dt->format(DATE_ATOM)`)، أو `null` (و `false` أو `[]` بيعتبروا `null`). ميلي ثانية أو `0` أو وقت بدون timezone = فشل |
+| `authorizeActivityAccess` | `{token, ip, userAgent}` | `{scope: "all"}` أو `{scope: "own", userId}` أو `null`. `token` هو الـ Bearer token تبع اللي فاتح الشاشة، أو `null` |
+
 - كل مفتاح بالـ body موجود دايماً، وقيمته `null` إذا مش معروف. الـ ids بتوصل **نصوص** (`"5"` مش `5`)، لأن الـ store بيخزّنها `varchar`. حوّلها قبل ما تمررها لدالة PHP typed.
 - **`verifyToken` ما بترمي أبداً لـ token غلط.** رجّع `null`. الـ exception أو الـ 500 بيعتبرهم الـ sidecar "المشروع واقع" وبيرد 503، فالـ client ما بيعرف إنه لازم يعيد الربط.
 - **ليش `{"result": ...}`؟** لأن `json_encode` بيحوّل الـ array الفاضية لـ `[]`، والـ frameworks ما بتبعت `null` لحالها مضبوط. لهيك `values: []` و `null` بأي حقل اختياري مقبولين وبيعتبروا "ما في".
 - كل رد بينفحص بـ zod، وأي شكل غلط بيرمي exception (fail closed). الـ exception بتذكر اسم الـ hook ورقم الـ HTTP بس، وما بتذكر الـ secret ولا أي token.
 - الـ redirects ممنوعة (`redirect: "error"`)، عشان الـ secret والـ tokens ما يطلعوا لمكان ثاني. الـ timeout الافتراضي 15 ثانية (`timeoutMs`).
 - `checkLogin` ما بياخد `req` لأنه ما بيعبر الشبكة، فبياخد `ip` و `userAgent` بداله.
+
+### المشروع بينادي الـ sidecar: إلغاء مستخدم
+
+الاتجاه المعاكس طلب واحد. الـ sidecar بيركّب router داخلي بنفس الـ secret:
+
+```js
+app.use("/internal/mcp", connector.internalRouter({ secret: process.env.MCP_HOOK_SECRET }));
+```
+
+والمشروع بيناديه لما تتغيّر كلمة السر، أو ينوقف مستخدم، أو "خروج من كل الأجهزة":
+
+```php
+// Laravel
+Http::withHeaders(['X-MCP-Hook-Secret' => config('services.mcp.hook_secret')])
+    ->post(config('services.mcp.sidecar_base') . '/internal/mcp/revokeUser', ['userId' => (string) $user->id])
+    ->throw();   // أي رد غير 200 = ما خلص، أعد المحاولة (queue job مع retry)
+```
+
+| الطلب | الرد |
+|---|---|
+| `POST <mount>/revokeUser` مع `X-MCP-Hook-Secret` و `{"userId": "5", "deleteSessions": true}` | `200 {"result": {"refreshTokens": 2, "codes": 0, "sessionIds": ["..."], "sessionsDeleted": true}}` |
+| secret غلط أو ناقص | `403`، قبل ما ينقرأ الـ body |
+| body غلط | `400` |
+| القاعدة أو hook فشل | `503` مع `Retry-After`. الـ refresh tokens بتكون انلغت أول، وإعادة المحاولة بتكمّل حذف الـ sessions |
+
+- `deleteSessions` افتراضياً `true`: الـ sidecar بينادي `deleteSession` عندك لكل session. إذا المشروع بيحذف كل sessions المستخدم لحاله، أو السيرفر بيخدم طلب واحد بنفس الوقت (`php artisan serve`، وهون نداء راجع من الـ sidecar بيعلّق)، ابعت `false` واحذف الـ `sessionIds` اللي رجعت.
+- `connector.internalRouter` بيرفض ينبني بدون secret من 32 حرف. **والمسار ممنوع يكون public** زي مسار الـ hooks: اقفل `/internal/*` بالـ proxy.
 
 ### جهة الـ PHP
 
@@ -210,6 +260,9 @@ McpHooks::serve(getenv('MCP_HOOK_SECRET'), [
     'isUserActive'         => fn (array $a) => (bool) ...,
     'findSessionIdByToken' => fn (array $a) => /* id أو */ null,
     'checkLogin'           => fn (array $a) => /* افحص $a['fields'] */ ['userId' => ...],
+    // اختياريات، مع optional: [...] بالـ sidecar:
+    'tokensValidAfter'        => fn (array $a) => User::find($a['userId'])?->password_changed_at?->getTimestamp(),
+    'authorizeActivityAccess' => fn (array $a) => /* مين صاحب $a['token']؟ */ $isAdmin ? ['scope' => 'all'] : null,
 ]);
 ```
 
@@ -230,7 +283,7 @@ McpHooks::serve(getenv('MCP_HOOK_SECRET'), [
 
 ```js
 const { z } = require("zod");
-const { defineTool, CREATE, UPDATE, clean, idempotencyKey } = require("mcp-connector-kit");
+const { defineTool, CREATE, UPDATE, clean } = require("mcp-connector-kit");
 
 module.exports = [
   defineTool({
@@ -252,19 +305,43 @@ module.exports = [
     description: "WRITES a real expense. State exactly what will be created and get the user's confirmation first.",
     schema: { amount: z.number().positive(), note: z.string().max(200).optional() },
     annotations: CREATE,
-    handler: async (a, { api, user }) =>
-      api("POST", "/api/expenses", { body: { ...a, idempotency_key: idempotencyKey("mcp", user.id, [a.amount, a.note]) } }),
+    // أداة إنشاء: الـ package بيبعت Idempotency-Key لحاله (تحت). هون كمان بالـ body لمشروع بيقرأه من هناك.
+    handler: async (a, { api, idempotencyKey }) => api("POST", "/api/expenses", { body: { ...a, idempotency_key: idempotencyKey } }),
   }),
 ];
 ```
 
 - `schema` بيصير `z.object(schema).strict()`، فأي حقل زيادة بينرفض. وبيتحوّل لـ JSON Schema بـ `tools/list`.
-- **الـ handler ما بيلمس القاعدة أبداً.** بيستدعي `ctx.api(method, path, { query, body })` بس. هاي بتبعت لـ `http://127.0.0.1:$PORT` (أو `MCP_INTERNAL_API_BASE`) مع نفس الـ Bearer token، وما بتسمح لأي path يطلع برّا هاد الـ origin.
+- **الـ handler ما بيلمس القاعدة أبداً.** بيستدعي `ctx.api(method, path, { query, body, headers })` بس. هاي بتبعت لـ `http://127.0.0.1:$PORT` (أو `MCP_INTERNAL_API_BASE`) مع نفس الـ Bearer token، وما بتسمح لأي path يطلع برّا هاد الـ origin.
 - `annotations` الافتراضي `READ`. أداة الكتابة لازم تحط `CREATE` أو `UPDATE`، وهاد كمان اللي بيخلّي السجل يعتبرها كتابة.
 - لا تعرّف حقل `reason`. الـ package بيضيفه لكل أداة لحاله (تحت).
 - خطأ الأداة مش خطأ بروتوكول: 403 بترجع نتيجة `isError: true` بنص مثل "Forbidden: …"، عشان النموذج يشرح للمستخدم. النص قابل للتغيير بـ `api.messages`.
 - النتيجة الأطول من 60 ألف حرف بتنقص مع تلميح للنموذج يضيّق الطلب.
-- `idempotencyKey` بيفيد بس إذا الـ route نفسه بيحترم المفتاح. إذا المشروع ما عنده هيك اشي، ابنيه قبل أي أداة إنشاء.
+- المفتاح بيفيد بس إذا الـ route نفسه بيحترمه. إذا المشروع ما عنده هيك اشي، ابنيه قبل أي أداة إنشاء.
+
+### headers و idempotency
+
+`ctx.api` بتاخد `headers` لكل طلب: `api("POST", "/api/x", { body, headers: { "X-Trace": id } })`. الـ `Authorization` و `Cookie` و `Host` و `Proxy-Authorization` و `Content-Length` و `Transfer-Encoding` و `Connection` بضلوا بإيد الـ package: أداة بتحاول تحط واحد منهم بترمي خطأ (بأي حالة أحرف) وما بينبعت اشي. و header باسم أو قيمة غلط (سطر جديد، حروف مش ASCII) بينرفض قبل الإرسال، عشان ما يبين كأنه "الكتابة يمكن صارت".
+
+**مفتاح تلقائي لأدوات الإنشاء.** كل استدعاء لأداة كتابة مش idempotent (يعني `CREATE`) بياخد مفتاح، و `ctx.api` بتبعته بـ header اسمه `Idempotency-Key` على كل طلب كتابة (أي method غير `GET` و `HEAD`):
+
+- المفتاح محسوب من: المستخدم، واسم الأداة، والمدخلات بعد الـ schema (ترتيب المفاتيح ما بيفرق، و `reason` مش داخل). فإعادة نفس الطلب بتطلّع نفس المفتاح، ومستخدم ثاني أو مدخلات ثانية بتطلّع غيره.
+- **الشكل بالضبط:** `<prefix><separator><48 حرف hex صغير>`. الافتراضي `mcp-` وبعدها 48، يعني **52 حرف**، وكلها من `A-Z a-z 0-9 - _`. الـ prefix من 1 لـ 32 حرف من نفس المجموعة، والـ separator واحد من `-` `_` `.` `:`، فأقصى طول **81 حرف** (32 + 1 + 48).
+- نفس المفتاح موجود بـ `ctx.idempotencyKey` إذا المشروع بيقرأه من الـ body.
+- أداة بتعمل كتابتين بنفس الاستدعاء: الأولى بتاخد المفتاح، والثانية مفتاح ثاني ثابت (ونفس الاثنين عند الإعادة).
+- header بتحطه الأداة بإيدها بنفس الاسم بيغلب التلقائي.
+- **أدوات `UPDATE` ما بتاخد مفتاح** إلا إذا طلبت (`defineTool({ idempotency: true })`)، لأنها idempotent أصلاً، ومفتاح ثابت على المحتوى بيخلّي backend بيحترم المفاتيح يتجاهل "رجّع السعر لـ 5" بعد 5 ← 6 ← 5. و `idempotency: false` بيطفيه لأداة إنشاء.
+- زي أي مفتاح على المحتوى: إنشاءين متطابقين عن قصد بدهم حقل بيختلف (ملاحظة).
+
+```js
+createConnector({
+  // ...
+  idempotency: { header: "Idempotency-Key", prefix: "mcp", separator: "-" },  // هاي الافتراضيات
+  // header: "X-Request-Key" لتغيير الاسم، أو header: false عشان ما ينبعت (المفتاح بضل بـ ctx.idempotencyKey)
+});
+```
+
+الدالة القديمة `idempotencyKey(prefix, userId, parts)` لسا بترجّع نفس مفاتيح 0.2 حرفياً (`mcp:<48 hex>`)، عشان المفاتيح المخزّنة عند المشاريع تضل تطابق. لـ backend بيرفض `:` استخدم `ctx.idempotencyKey`، أو مرّر `{ separator: "-" }` كمدخل رابع.
 
 خيارات `api`: `base` (افتراضي `MCP_INTERNAL_API_BASE` أو `http://127.0.0.1:$PORT`)، و `timeoutMs` (افتراضي 130 ثانية، خلّيه أطول من أبطأ كتابة عندك)، و `appName`، و `messages`.
 
@@ -278,9 +355,55 @@ module.exports = [
 
 - السجل ما بيوقّف الطلب. إذا فشلت الكتابة بالسجل، بينكتب خطأ بالـ console والرد بيروح عادي.
 - بدون foreign key للـ users عن قصد، واسم المستخدم بيننسخ بكل صف (`resolveUserName`).
-- القراءة: `connector.activityRouter` (`GET /?user_id=&tool=&event=&outcome=&writes_only=1&from=&to=&limit=&before_id=`) أو `connector.activity.list(filters)`. **الـ router ما فيه أي فحص صلاحية**، ركّبه خلف حماية الأدمن.
+- القراءة: `connector.activityRouter` (`GET /?user_id=&tool=&event=&outcome=&writes_only=1&from=&to=&limit=&before_id=`) أو `connector.activity.list(filters)`. الصلاحية بالقسم الجاي.
 - ما في حذف تلقائي. إذا بدك: `connector.activity.purgeOlderThan(days)`.
-- مدخلات الأدوات بتنحفظ زي ما هي. إذا في أداة بتاخد معلومات حساسة، لا تخليها تقبلها كنص حر.
+
+### مين بيشوف السجل
+
+الـ router بيفحص كل طلب بـ `hooks.authorizeActivityAccess(req)`:
+
+```js
+hooks.authorizeActivityAccess = async (req) => {
+  const user = await userFromRequest(req);            // زي ما المشروع بيعرف المستخدم
+  if (!user) return null;                             // 403
+  if (user.role === "admin") return { scope: "all" }; // كل الصفوف، وبيقدر يفلتر بـ user_id
+  return { scope: "own", userId: user.id };           // صفوفه هو بس، مهما حط بـ ?user_id=
+};
+app.use("/api/mcp-activity", connector.activityRouter);
+```
+
+- أي رد غير هدول (`false`، `{}`، `scope` مش معروف، `own` بدون `userId`) = 403. القراءة صارمة عن قصد: شكل مش مفهوم رفض، مش موافقة.
+- إذا الدالة رمت exception الرد 503 وما بينقرأ ولا صف (fail closed).
+- **بالـ sidecar**: `createHttpHooks({ ..., optional: ["authorizeActivityAccess"] })`، والـ sidecar بيسأل المشروع على `POST <base>/authorizeActivityAccess` بالـ Bearer token تبع اللي فاتح الشاشة. فشاشة الأدمن بتطلب السجل من الـ sidecar بنفس الـ session token.
+- **الدالة إجبارية لتركيب الشاشة.** بدونها قراءة `connector.activityRouter` بترمي خطأ وقت التشغيل: ما في router مفتوح. التسجيل نفسه بيشتغل بدونها، و `connector.activity.list(filters)` بتضل للمشروع اللي بيبني شاشته بإيده (وهو المسؤول عن حمايتها).
+- `connector.activity.router({ authorize })` نفس الـ router لو بدك تبنيه بإيدك، وبيرفض ينبني بدون الدالة.
+- **جاي من 0.x؟** `app.use(path, requireAdmin, connector.activityRouter)` ما عاد يكفي: اكتب `authorizeActivityAccess` (ممكن تكون نفس فحص `requireAdmin`)، وبعدها الـ guard القديم صار زيادة.
+
+### حجب الحقول الحساسة (redaction)
+
+افتراضياً المدخلات بتنحفظ زي ما هي. لتحجب حقول قبل ما ينكتب الصف:
+
+```js
+createConnector({
+  // ...
+  activity: {
+    redact: ["password", "card.number", "payments.*.iban"],
+    // أو: redact: { fields: [...], custom: (row) => ({ ...row, reason: null }) }
+  },
+});
+
+defineTool({ name: "set_pin", /* ... */ redact: ["pin"] });                                   // بتنضاف على العامة
+defineTool({ name: "list_pages", /* ... */ redact: { fields: [], replaceGlobal: true } });    // هاي الأداة: قواعدها بس
+```
+
+- **اسم بدون نقطة** (`"password"`) بيطابق هاد المفتاح بأي عمق. **مسار بنقط** (`"card.number"`) بيطابق من الجذر، و `*` أي مفتاح واحد. المطابقة مش حساسة لحالة الأحرف، والـ arrays شفافة (القاعدة بتشوف جوّاها).
+- القيمة المحجوبة بتصير `"[REDACTED]"` والمفتاح بضل، فالسجل بيبيّن إن الحقل انبعت. قيمة object بتنحجب كلها.
+- بينطبق على: المدخلات، ونتيجة أداة الكتابة المحفوظة (نفس القواعد على الـ object اللي رجع)، ونص الخطأ. وكل قيمة انحجبت طولها 4 أحرف أو أكثر بتنمسح كمان من النصوص الحرة: نتيجة نصية، ورسالة الخطأ، والـ `reason`.
+- القواعد العامة بتغطي كمان الصفوف اللي ما إلها أداة: مدخلات غلط (`invalid`) وأداة مش موجودة (`unknown_tool`).
+- الحجب قبل القصّ، فالـ preview تبع مدخلات طويلة ما فيه القيمة الأصلية.
+- `custom(row)` بتشتغل آخر اشي على `{ tool, outcome, isWrite, arguments, reason, result, error }` بعد حجب الحقول، وبترجّع أي من الأربعة الأخيرة معدّلة. لازم تكون sync. إذا رمت exception أو رجّعت شكل غلط، الصف بينكتب بعلامات بدل القيم (`{"_redaction_failed": true}` و `[REDACTED]`): ولا مرة القيم الأصلية، ولا مرة بدون صف.
+- الحجب للسجل بس. النموذج بيشوف نتيجة الأداة كاملة.
+- `reason` كلام النموذج وما إله حقول: بينمسح منه بس اللي انحجب من المدخلات. إذا بدك تشيله كله، `custom`.
 
 ---
 
@@ -305,11 +428,28 @@ module.exports = [
 - التدوير ما بيحرق الـ token إذا المشروع فشل بالنص. الزوج الجديد بينعمل أول (`isUserActive` ثم `createSession`)، وإلغاء القديم بالـ `UPDATE` المحروس هو آخر خطوة. إذا hook رمت exception الرد 500 `server_error` والـ refresh token والـ access token القديمين بضلوا شغّالين. طلبين تجديد بنفس اللحظة: واحد بيربح، والثاني بيحذف الزوج اللي عمله.
 - الإلغاء ما بيرد 200 إلا لما يخلص. إذا المشروع فشل بالنص الرد 503، والترتيب مختار عشان إعادة المحاولة تكمّل حتى لو المشروع عمل الشغل وضاع بس الرد: بالنوعين الصف بينعلّم ملغي أول وبعدين الـ session بتنحذف، فأي تدوير شغّال بنفس اللحظة بيخسر وبيمسح الزوج اللي عمله. وإعادة المحاولة بتلاقي الـ refresh token بالـ hash حتى لو صار ملغي، فبتكمّل حذف الـ session.
 - المستخدم الموقوف بينقطع بأول طلب (`verifyToken`)، والتجديد بينرفض (`isUserActive`).
+- التجديد بيسأل المشروع كل مرة: `isUserActive`، وبعدها `tokensValidAfter` إذا موجودة. وتبديل الكود بيسأل `tokensValidAfter` كمان. فمن لحظة ما المشروع يقول "هالـ grant خلص"، ما في تجديد.
 - إلغاء access token بيلغي الـ refresh token تبعه، وما بيلمس session متصفح أبداً.
 - منع الـ iframe على صفحة الدخول: `Content-Security-Policy: frame-ancestors 'none'` و `X-Frame-Options: DENY`.
 - Rate limit لكل IP: الدخول 10 بالدقيقة، والتسجيل 10، والـ token ستين، والإلغاء 30. الافتراضي بالذاكرة (replica وحدة). لأكثر من replica مرّر `rateLimit: ({ windowMs, max }) => middleware`.
 - `Cache-Control: no-store` على كل رد فيه tokens.
 - بالقاعدة بس SHA-256 للأكواد والـ refresh tokens.
+
+### إلغاء كل connectors مستخدم
+
+تغيير كلمة السر عند المشروع ما بيلغي لحاله الـ refresh token تبع الـ connector: الـ connector بيرجع يجدّد وبياخد session جديدة. لهيك **المشروع لازم ينادي `revokeUser` بثلاث حالات: تغيير كلمة السر، إيقاف المستخدم، و"خروج من كل الأجهزة".**
+
+```js
+const out = await connector.revokeUser(userId);
+// { refreshTokens: 2, codes: 0, sessionIds: ["..."], sessionsDeleted: true }
+```
+
+- بيحرق الأكواد اللي لسا ما انستخدمت، وبيلغي كل الـ refresh tokens، وبيحذف الـ sessions اللي وراهم (يعني الـ access tokens) بـ `deleteSession`. sessions المتصفح مش شغله وما بيلمسها.
+- الصفوف أول والـ sessions ثاني، زي `/oauth/revoke`: تدوير شغّال بنفس اللحظة بيخسر وبيمسح الزوج اللي عمله. مغطّى باختبار على MySQL حقيقي بالترتيبين.
+- إذا المشروع أو القاعدة فشلوا بالنص بيرمي exception. أعد النداء: بيرجع يحذف sessions كل صف انلغى بآخر ساعة (no-op للي انحذفت)، فالإعادة بتكمّل.
+- `revokeUser(userId, { deleteSessions: false })` ما بينادي `deleteSession` وبيرجّع الـ `sessionIds` للمشروع يحذفها هو.
+- لمشروع مش Node: نفس الاشي كـ endpoint (قسم الـ sidecar، "المشروع بينادي الـ sidecar").
+- `tokensValidAfter` خط دفاع ثاني لنفس الحالات: إذا النداء ما وصل (queue واقف، deploy)، التجديد الجاي بينرفض لحاله.
 
 ## بروتوكول MCP
 
@@ -326,6 +466,9 @@ Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، ب�
 - **الـ annotations تلميح، مش حماية.** Claude و ChatGPT عادةً بيطلبوا تأكيد قبل أداة كتابة، بس هاد قرار الـ client، والمستخدم بيقدر يختار "اسمح دايماً". ونتائج الأدوات فيها نصوص من مصدر خارجي ممكن تحاول توجّه النموذج. خلّي أدوات الكتابة قليلة، وكل وحدة محمية بالـ route نفسه (صلاحية، حدود، idempotency).
 - **جدول `oauth_clients` ما بيتنظّف.** أي حدا بيقدر يسجّل client (10 بالدقيقة لكل IP).
 - **التدوير مش ذرّي مع المشروع بالكامل.** إذا `createSession` انتهى وقتها بس المشروع عمل الـ session فعلاً، بتضل session يتيمة ما حدا معه الـ token تبعها (بتبين بقائمة الجلسات لحد ما تنتهي). وحذف الـ session القديمة بعد التدوير محاولة وحدة: إذا فشل بهديك اللحظة، الـ access token القديم بضل شغّال لحد ما `purgeExpired` يعيد محاولة الحذف قبل ما يمسح الصف الملغي (بعد `keepRevokedDays`، وإذا المشروع لسا واقع بيخلّي الصف للمرة الجاية). بس الصف اللي خلص عمره (90 يوم) بينمسح بكل الأحوال، وبعدها `/oauth/revoke` بيعتبر الـ session تبعه session متصفح وما بيلغيها. ونفس الاشي لـ session ما انلغت وعاشت عند المشروع أكثر من الـ refresh token تبعها. الحل الكامل بده idempotency key بـ `createSession`، وهاد تغيير بتوقيع الـ hook (major).
+- **`revokeUser` ودخول بنفس اللحظة.** كود انبدّل قبل `revokeUser` بلحظة ممكن يكتب الـ refresh token تبعه بعده، فبضل شغّال. بدون `tokensValidAfter` هاد سباق مفتوح (نافذته أجزاء من الثانية)؛ معها بينرفض بأول تجديد.
+- **إعادة محاولة `revokeUser` إلها ساعة.** بعدها الـ sessions اللي ما انحذفت بتستنى `purgeExpired` (بعد `keepRevokedDays`). خلّي الإعادة بـ queue job مش يدوية.
+- **`tokensValidAfter` بتقارن بالثانية وبساعتين.** grant انعمل بنفس ثانية الـ cut-off بينرفض (المستخدم بيعيد الربط). وإذا ساعة المشروع سابقة ساعة القاعدة، ربط جديد بهالفرق بينرفض عند أول تجديد.
 - **مسار الـ hooks بالـ sidecar أقوى من أي اشي ثاني بالـ package.** بالـ secret لحاله بتقدر تعمل session لأي مستخدم. الـ secret لازم يضل سرّي، والمسار لازم يضل داخلي.
 - **SQL خاص بـ MySQL و MariaDB.** Postgres بده store ثاني بنفس الواجهة (`createOAuthStore`).
 
@@ -339,6 +482,8 @@ MCP_KIT_TEST_DB_URL='mysql://user:pass@127.0.0.1:3306/?allowPublicKeyRetrieval=t
 ```
 
 MySQL 8.4 وما بعده بيطلب `caching_sha2_password`، و `mysql2` بيرفضها على اتصال بدون TLS إلا مع `allowPublicKeyRetrieval=true` (ما في خطر على `127.0.0.1`). خلّي علامات التنصيص: zsh بيقرأ `?` كـ glob. والمستخدم لازم يكون عنده صلاحية `CREATE DATABASE`.
+
+اختبارات القاعدة ثلاث ملفات، وبيتشاركوا `test/helpers/stack.js` (قاعدة مؤقتة ومشروع وهمي): `flow.dbtest.js` للرحلة كاملة، و `revoke.dbtest.js` لـ `revokeUser` (مع سباق التدوير وفشل المشروع بالنص) و `tokensValidAfter` والـ endpoint الداخلي، و `activity.dbtest.js` لصلاحية السجل والحجب زي ما بينكتب بالجدول.
 
 `test/flow.dbtest.js` بيعمل قاعدة مؤقتة وبيحذفها، وبيمشي الرحلة كاملة على قاعدة حقيقية ومشروع وهمي بالذاكرة: تسجيل، دخول غلط وبعدين صح، رفض verifier غلط، كود بينحرق، طلبين بنفس اللحظة على نفس الكود (واحد بس بيربح)، client ثاني ما بيقدر يستخدم الكود، أدوات عبر loopback، أداة كتابة مرفوضة لموظف، السجل مع `reason` واسم المستخدم، تدوير الـ refresh، مستخدم موقوف، الإلغاء بأنواعه، والتنظيف.
 
@@ -366,11 +511,11 @@ MySQL 8.4 وما بعده بيطلب `caching_sha2_password`، و `mysql2` بي�
 
 1. تأكد إن المشروع عنده sessions على السيرفر، وإن الـ middleware بيقبل Bearer، و zod 4.
 2. `npm install github:nidaldh/mcp-connector-kit#<آخر tag>`، وانسخ ملفات `sql/` للـ migrations.
-3. اكتب `src/mcp/hooks.js` بالدوال الست.
+3. اكتب `src/mcp/hooks.js` بالدوال الست، و `authorizeActivityAccess` إذا بدك شاشة السجل.
 4. اكتب `src/mcp/tools.js`: ابدأ بـ `whoami` وأداة حالة. أداة لكل route مفيد، وكلها بتستدعي `ctx.api` بس.
-5. لكل أداة كتابة: `CREATE` أو `UPDATE`، ووصف بيبدأ بـ "WRITES … confirm with the user first"، ومفتاح idempotency لأي إنشاء.
+5. لكل أداة كتابة: `CREATE` أو `UPDATE`، ووصف بيبدأ بـ "WRITES … confirm with the user first". أدوات الإنشاء بتبعت `Idempotency-Key` لحالها: تأكد إن الـ route بيحترمه. وأي حقل حساس حطه بـ `activity.redact`.
 6. اكتب `server.instructions`: شو المشروع، والعملة، والتوقيت، ولغة الرد.
-7. ركّب الـ routers والتنظيف اليومي وشاشة السجل للأدمن.
+7. ركّب الـ routers والتنظيف اليومي وشاشة السجل للأدمن، ونادي `connector.revokeUser(userId)` من تغيير كلمة السر وإيقاف المستخدم و"خروج من كل الأجهزة".
 8. شغّل اختبارات المشروع، وجرّب الرحلة بحساب أدمن وحساب بصلاحيات أقل.
 9. حط `PUBLIC_API_ORIGIN`، وانشر، وافحص بالـ curl.
 10. اربطه من Claude و ChatGPT واسأل سؤال حقيقي.

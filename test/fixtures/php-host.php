@@ -19,6 +19,16 @@ McpHooks::serve((string) getenv('MCP_HOOK_SECRET'), [
     'deleteSession' => fn (array $a) => null,
     'isUserActive' => fn (array $a) => $a['userId'] === '5',
     'findSessionIdByToken' => fn (array $a) => $a['token'] === 'good' ? 9 : null,
+    'tokensValidAfter' => fn (array $a) => match ($a['userId']) {
+        '5' => (new DateTimeImmutable('2027-01-15T08:00:00+00:00'))->getTimestamp(),
+        'ms' => 1800000000000, // a host that answers in milliseconds
+        default => null,
+    },
+    'authorizeActivityAccess' => fn (array $a) => match ($a['token']) {
+        'admin' => ['scope' => 'all'],
+        'clerk' => ['scope' => 'own', 'userId' => 7],
+        default => null,
+    },
     'checkLogin' => function (array $a) {
         if (($a['fields']['password'] ?? null) === 'pw') {
             return ['userId' => 5];

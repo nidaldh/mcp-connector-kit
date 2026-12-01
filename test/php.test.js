@@ -78,3 +78,19 @@ test("McpHooks.php refuses a wrong secret and an unknown hook", { skip: !hasPhp 
     assert.equal(get.status, 405);
   });
 });
+
+test("McpHooks.php serves the optional hooks a host implements", { skip: !hasPhp && "php not on PATH" }, async () => {
+  await withPhpHost(async (base) => {
+    const hooks = createHttpHooks({ base, secret: SECRET, optional: ["tokensValidAfter", "authorizeActivityAccess"] });
+    // PHP's getTimestamp() is epoch seconds; "no cut-off" comes back as null.
+    assert.equal(await hooks.tokensValidAfter("5"), 1800000000);
+    assert.equal(await hooks.tokensValidAfter("6"), null);
+    await assert.rejects(hooks.tokensValidAfter("ms"), /unexpected result/, "milliseconds are refused");
+
+    const req = (token) => ({ headers: token ? { authorization: `Bearer ${token}` } : {}, ip: "1.2.3.4", get: (h) => (h === "user-agent" ? "UA/1" : undefined) });
+    assert.deepEqual(await hooks.authorizeActivityAccess(req("admin")), { scope: "all" });
+    assert.deepEqual(await hooks.authorizeActivityAccess(req("clerk")), { scope: "own", userId: 7 });
+    assert.equal(await hooks.authorizeActivityAccess(req("stranger")), null);
+    assert.equal(await hooks.authorizeActivityAccess(req(null)), null);
+  });
+});

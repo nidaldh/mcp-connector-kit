@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.0.0 — 2026-12-01
+
+Five gaps found by a Laravel host running the kit as a sidecar. Four are additive. The fifth is the reason for the major version.
+
+### Breaking: the activity router needs `authorizeActivityAccess`
+
+- **`connector.activityRouter` no longer exists without the `authorizeActivityAccess` hook.** Reading it without the hook throws at startup; there is no open router any more. In 0.x it had no access check and relied on the host mounting it behind its own guard, which a sidecar could not do.
+- **`connector.activity.router()` now takes `{ authorize }` and throws without it.** The 0.x call with no arguments built the open router.
+- **Migration:** add the hook to `hooks` (it can be the check your admin guard already does), then mount `connector.activityRouter` as before. A host that does not mount the router changes nothing: recording, `connector.activity.list()` and `activity: false` are as they were. A sidecar passes `optional: ["authorizeActivityAccess"]` to `createHttpHooks` and serves the hook.
+- Nothing else in this release breaks a 0.2 host; see "Idempotency" for one behaviour change.
+
+### `ctx.api` headers and the idempotency key
+
+- **`ctx.api(method, path, { query, body, headers })`.** A tool can send its own headers. `Authorization`, `Proxy-Authorization`, `Cookie`, `Host`, `Content-Length`, `Transfer-Encoding` and `Connection` stay under the connector's control: a tool that sets one (any letter case) gets an error and nothing is sent. A malformed header name or value is refused before the request, so it never reads as "the change MAY have been made".
+- **Behaviour change — automatic `Idempotency-Key` on creates.** Every call of a write tool that is not already idempotent (`CREATE`: `readOnlyHint: false` without `idempotentHint: true`) now gets a key, exposed as `ctx.idempotencyKey` and sent by `ctx.api` as an `Idempotency-Key` header on every write (any method but `GET`/`HEAD`). The key is derived from the user, the tool name and the validated arguments (key order ignored, `reason` not included), so a retried call sends the same key. A second write inside one call gets a second, equally stable key. A header the tool sets itself wins. `UPDATE` tools get no key unless they ask (`defineTool({ idempotency: true })`): a content-derived key on an idempotent update would make a backend that honours keys ignore "set it back to A" after A, B, A. `idempotency: false` turns it off for one tool. **If your backend already reads an `Idempotency-Key` header, your create tools now send one**: two identical creates by the same user are then one create, as they already were for tools using `idempotencyKey()`. Set `idempotency: { header: false }` to keep 0.2 behaviour.
+- **`createConnector({ idempotency: { header, prefix, separator } })`.** `header` renames the header or, with `false`, sends none (the key stays in `ctx.idempotencyKey`). Key format: `<prefix><separator><48 lowercase hex>`; defaults `mcp` and `-`, so `mcp-` plus 48 hex, 52 characters, all in `A-Z a-z 0-9 - _`. `prefix` is 1 to 32 of those characters, `separator` one of `-` `_` `.` `:`; the longest possible key is 81 characters. Bad values throw at startup.
+- **`idempotencyKey(prefix, userId, parts)` is unchanged**: it returns the exact keys 0.2 returned (`mcp:<48 hex>`), pinned by a test, so keys a host has stored keep matching. It takes a fourth argument `{ separator }` for a backend that rejects `:`.
+
+### Activity log redaction
+
+- **`activity: { redact }`**: an array of field names or dotted paths, or `{ fields, custom }`. A bare name (`"password"`) matches that key at any depth; a path (`"card.number"`, `"payments.*.iban"`) matches from the root, `*` being any one key. Matching ignores letter case and sees through arrays. A matched value becomes `"[REDACTED]"`; the key stays.
+- Applied before the row is stored, and before the size cap, to the arguments, to a write tool's stored result (the same rules, on the value the handler returned) and to the error text. Every removed value of 4 or more characters is also scrubbed from free text: a text result, the error message and the model's `reason`.
+- Per tool: `defineTool({ redact: [...] })` adds rules; `redact: { fields, replaceGlobal: true }` uses only the tool's own. Global rules also cover rows that have no tool: `invalid` and `unknown_tool`.
+- `custom(row)` runs last on `{ tool, outcome, isWrite, arguments, reason, result, error }` and returns any of the last four changed. It must be synchronous. If it throws or returns the wrong shape the row is stored with whole-field markers: never the raw values, never no row.
+- Without any rule a row is byte-for-byte what 0.2 wrote.
+
+### Revoking a user, and re-checking the host on refresh
+
+- **`connector.revokeUser(userId, { deleteSessions = true })`** ends every connector grant of one user: unused codes are burnt, every refresh token is revoked, and the sessions behind them (the access tokens) are deleted through `deleteSession`. Browser sessions are not touched. Rows go first, so a rotation in flight loses its claim. A database or hook failure throws; calling again finishes the job (the sessions of every row revoked in the last hour are ended again). Returns `{ refreshTokens, codes, sessionIds, sessionsDeleted }`. **Call it on password change, user deactivation and "log out everywhere".**
+- **`connector.internalRouter({ secret })`** serves the same for a host that is not this process: `POST <mount>/revokeUser` with `X-MCP-Hook-Secret` and `{ "userId": "5", "deleteSessions": true }` answers `200 { "result": ... }`, `403` for a wrong secret (before the body is read), `400` for a bad body, `503` with `Retry-After` when the database or a hook failed. It refuses to be built without a secret of 32+ characters. Mount it on a path the proxy does not route.
+- **Optional hook `tokensValidAfter(userId)`** returns `null`, a `Date`, epoch **seconds**, or an ISO 8601 time **with a zone**. It is asked on every refresh (after `isUserActive`) and every code exchange; a grant issued at or before that time is refused with `invalid_grant` and its session ended. A hook that throws, or an answer that cannot be read (milliseconds, `0`, a time with no zone), is `500 server_error` with the token kept: it never reads as "no cut-off".
+- **`createHttpHooks({ optional: [...] })`** adds optional hooks to the HTTP hooks. None by default, so a host that does not serve them is not called. `McpHooks.php` allows `tokensValidAfter` and `authorizeActivityAccess`.
+- `validateHooks` still requires exactly the six hooks; an optional hook that is present must be a function. New exports: `OPTIONAL_HOOKS`, `createInternalRouter`.
+
+### Activity log access
+
+- **Hook `authorizeActivityAccess(req)`** (optional for the connector, required for the router). With it, `connector.activityRouter` authorizes every request itself: `{ scope: "all" }` (or `true`) sees every row, `{ scope: "own", userId }` sees only that user's rows whatever `user_id` the query asks for, anything else is `403`, and a hook that throws is `503` with nothing read. Behind a sidecar it is `POST <base>/authorizeActivityAccess` with `{ token, ip, userAgent }`, `token` being the caller's Bearer token.
+- `connector.activity.router({ authorize })` builds the same router by hand.
+- Responses carry `Cache-Control: no-store`.
+
+### For a host upgrading from 0.2
+
+- **Required only if you mount `activityRouter`: add `authorizeActivityAccess`** (above). To use the rest: call `revokeUser` from your password-change, deactivation and logout-everywhere code; list sensitive fields in `activity.redact`; check that your create routes honour `Idempotency-Key` (or turn the header off).
+- Sidecar: mount `connector.internalRouter({ secret })`, block `/internal/*` at the proxy, and pass `optional: [...]` to `createHttpHooks` for each optional hook the host serves. `examples/sidecar/server.js` shows it; `examples/sidecar/package.json` pins `#v1.0.0`.
+- `test/helpers/stack.js` now holds the database test helpers; `test/revoke.dbtest.js` and `test/activity.dbtest.js` are new.
+
+No new SQL. No new dependencies. The six hook signatures and all tables are unchanged. `idempotencyKey()` keeps its `:` default in this major too: changing it would stop stored keys matching.
+
 ## 0.2.1 — 2026-12-01
 
 Three small fixes from the 0.2.0 review.

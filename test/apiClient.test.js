@@ -54,3 +54,49 @@ test("a lost answer on a write warns not to retry", async () => {
   await assert.rejects(api("POST", "/api/expenses", { body: {} }), (err) => /do not retry/.test(err.toolMessage));
   await assert.rejects(api("GET", "/api/x"), (err) => /Try again/.test(err.toolMessage));
 });
+
+test("a tool can send its own headers, next to the ones the connector sets", async () => {
+  const seen = [];
+  const api = makeApi("tok123", { fetchImpl: fakeFetch(200, {}, seen), base: "http://127.0.0.1:3000" });
+  await api("POST", "/api/x", { body: { a: 1 }, headers: { "Idempotency-Key": "k-1", "X-Trace": 7, "X-Skip": undefined } });
+  const h = seen[0].init.headers;
+  assert.equal(h["Idempotency-Key"], "k-1");
+  assert.equal(h["X-Trace"], "7");
+  assert.ok(!("X-Skip" in h));
+  assert.equal(h.Authorization, "Bearer tok123");
+  assert.equal(h["Content-Type"], "application/json");
+});
+
+test("a tool cannot set the auth header, a cookie or the host, in any letter case", async () => {
+  const seen = [];
+  const api = makeApi("tok123", { fetchImpl: fakeFetch(200, {}, seen), base: "http://127.0.0.1:3000" });
+  for (const name of ["Authorization", "authorization", "AUTHORIZATION", "Proxy-Authorization", "Cookie", "Host", "Content-Length"]) {
+    await assert.rejects(api("GET", "/api/x", { headers: { [name]: "Bearer other" } }), /set by the connector/, name);
+  }
+  assert.equal(seen.length, 0, "nothing was sent");
+});
+
+test("a malformed header is refused before anything is sent, so it never reads as a lost write", async () => {
+  const seen = [];
+  const api = makeApi("t", { fetchImpl: fakeFetch(200, {}, seen), base: "http://127.0.0.1:3000" });
+  await assert.rejects(api("POST", "/api/x", { body: {}, headers: { "X-A": "line\r\nInjected: 1" } }), (err) => /bad header/.test(err.message) && !err.toolMessage);
+  await assert.rejects(api("POST", "/api/x", { body: {}, headers: { "bad name": "v" } }), /bad header/);
+  await assert.rejects(api("POST", "/api/x", { body: {}, headers: { "X-A": "عربي" } }), /bad header/);
+  assert.equal(seen.length, 0);
+});
+
+test("the idempotency header goes on writes only, numbers each write, and yields to the tool's own", async () => {
+  const seen = [];
+  const api = makeApi("t", {
+    fetchImpl: fakeFetch(200, {}, seen),
+    base: "http://127.0.0.1:3000",
+    idempotency: { header: "Idempotency-Key", key: (n) => `key-${n}` },
+  });
+  await api("GET", "/api/x");
+  await api("POST", "/api/x", { body: {} });
+  await api("PUT", "/api/x", { body: {} });
+  await api("POST", "/api/x", { body: {}, headers: { "idempotency-key": "mine" } });
+  await api("DELETE", "/api/x");
+  const keys = seen.map((s) => Object.entries(s.init.headers).filter(([k]) => k.toLowerCase() === "idempotency-key").map(([, v]) => v));
+  assert.deepEqual(keys, [[], ["key-0"], ["key-1"], ["mine"], ["key-3"]]);
+});

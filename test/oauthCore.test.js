@@ -91,3 +91,35 @@ test("sha256Hex is stable and 64 hex chars", () => {
   assert.match(core.sha256Hex("x"), /^[0-9a-f]{64}$/);
   assert.equal(core.sha256Hex("x"), core.sha256Hex("x"));
 });
+
+test("validAfterSeconds reads a Date, epoch seconds or an ISO time with a zone, and refuses anything ambiguous", () => {
+  const t = 1_800_000_000;
+  assert.equal(core.validAfterSeconds(null), null);
+  assert.equal(core.validAfterSeconds(undefined), null);
+  assert.equal(core.validAfterSeconds(t), t);
+  assert.equal(core.validAfterSeconds(t + 0.7), t);
+  assert.equal(core.validAfterSeconds(new Date(t * 1000 + 300)), t);
+  assert.equal(core.validAfterSeconds("2027-01-15T08:00:00Z"), 1800000000);
+  assert.equal(core.validAfterSeconds("2027-01-15T11:00:00.250+03:00"), 1800000000);
+  // milliseconds would read as a date far in the future and lock everyone out; seconds read as
+  // milliseconds would read as 1970 and refuse nobody. Neither may pass quietly.
+  assert.throws(() => core.validAfterSeconds(t * 1000), /tokensValidAfter/);
+  assert.throws(() => core.validAfterSeconds(0), /tokensValidAfter/);
+  assert.throws(() => core.validAfterSeconds(1_800_000), /tokensValidAfter/);
+  assert.throws(() => core.validAfterSeconds("2027-01-15 08:00:00"), /tokensValidAfter/, "no zone: whose clock?");
+  assert.throws(() => core.validAfterSeconds("2027-01-15T08:00:00"), /tokensValidAfter/);
+  assert.throws(() => core.validAfterSeconds("1800000000"), /tokensValidAfter/);
+  assert.throws(() => core.validAfterSeconds(new Date("nope")), /tokensValidAfter/);
+  assert.throws(() => core.validAfterSeconds(true), /tokensValidAfter/);
+  assert.throws(() => core.validAfterSeconds({}), /tokensValidAfter/);
+});
+
+test("issuedAfter: a grant from the same second as the cut-off is refused, and so is one with no known time", () => {
+  assert.equal(core.issuedAfter(100, null), true);
+  assert.equal(core.issuedAfter(101, 100), true);
+  assert.equal(core.issuedAfter(100, 100), false);
+  assert.equal(core.issuedAfter(99, 100), false);
+  assert.equal(core.issuedAfter(NaN, 100), false);
+  assert.equal(core.issuedAfter(undefined, 100), false);
+  assert.equal(core.issuedAfter(null, 100), false);
+});
