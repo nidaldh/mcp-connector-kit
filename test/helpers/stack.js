@@ -80,6 +80,13 @@ function fakeHost() {
       const s = bySessionToken(token);
       return s ? s.id : null;
     },
+    // The Owner (id 1) is the admin; any other signed-in user sees their own rows.
+    async authorizeActivityAccess(req) {
+      const h = req.headers.authorization || "";
+      const v = h.startsWith("Bearer ") ? await hooks.verifyToken(h.slice(7)) : null;
+      if (!v) return null;
+      return v.user.id === "1" ? { scope: "all" } : { scope: "own", userId: v.user.id };
+    },
     async checkLogin({ fields }) {
       const u = [...users.values()].find((x) => x.name === fields.identifier);
       if (!u || !u.active || u.password !== fields.password) return { error: "Wrong name or password." };

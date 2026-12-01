@@ -10,17 +10,10 @@ const assert = require("node:assert/strict");
 const { skip, startStack, oauthClient } = require("./helpers/stack");
 
 test("the guarded activity router: an admin sees every row, a clerk only their own, a stranger nothing", { skip }, async () => {
-  const stack = await startStack({ mountActivity: false });
-  const { host, base, connector, rpc, stop } = stack;
+  const stack = await startStack();
+  const { base, connector, rpc, stop } = stack;
   try {
-    // Owner (id 1) is the admin; anyone else with a live session sees their own rows.
-    host.hooks.authorizeActivityAccess = async (req) => {
-      const h = req.headers.authorization || "";
-      const v = h.startsWith("Bearer ") ? await host.hooks.verifyToken(h.slice(7)) : null;
-      if (!v) return null;
-      return v.user.id === "1" ? { scope: "all" } : { scope: "own", userId: v.user.id };
-    };
-    host.app.use("/admin/activity", connector.activityRouter);
+    // The fake host's authorizeActivityAccess: the Owner (id 1) is the admin, anyone else sees their own rows.
     const claude = await oauthClient(stack);
     const owner = await claude.connect();
     const clerk = await claude.connect("Clerk", "clerk-pw");

@@ -1,8 +1,15 @@
 # Changelog
 
-## 0.3.0 — 2026-12-01
+## 1.0.0 — 2026-12-01
 
-Five gaps found by a Laravel host running the kit as a sidecar. Everything is additive: a 0.2 host that changes nothing keeps working, with the one behaviour change called out under "Idempotency".
+Five gaps found by a Laravel host running the kit as a sidecar. Four are additive. The fifth is the reason for the major version.
+
+### Breaking: the activity router needs `authorizeActivityAccess`
+
+- **`connector.activityRouter` no longer exists without the `authorizeActivityAccess` hook.** Reading it without the hook throws at startup; there is no open router any more. In 0.x it had no access check and relied on the host mounting it behind its own guard, which a sidecar could not do.
+- **`connector.activity.router()` now takes `{ authorize }` and throws without it.** The 0.x call with no arguments built the open router.
+- **Migration:** add the hook to `hooks` (it can be the check your admin guard already does), then mount `connector.activityRouter` as before. A host that does not mount the router changes nothing: recording, `connector.activity.list()` and `activity: false` are as they were. A sidecar passes `optional: ["authorizeActivityAccess"]` to `createHttpHooks` and serves the hook.
+- Nothing else in this release breaks a 0.2 host; see "Idempotency" for one behaviour change.
 
 ### `ctx.api` headers and the idempotency key
 
@@ -29,18 +36,17 @@ Five gaps found by a Laravel host running the kit as a sidecar. Everything is ad
 
 ### Activity log access
 
-- **Optional hook `authorizeActivityAccess(req)`.** With it, `connector.activityRouter` authorizes every request itself: `{ scope: "all" }` (or `true`) sees every row, `{ scope: "own", userId }` sees only that user's rows whatever `user_id` the query asks for, anything else is `403`, and a hook that throws is `503` with nothing read. Behind a sidecar it is `POST <base>/authorizeActivityAccess` with `{ token, ip, userAgent }`, `token` being the caller's Bearer token.
-- `connector.activity.guardedRouter({ authorize })` builds the same router and throws without `authorize`.
-- **Deprecated:** `connector.activityRouter` without the hook. It is still the open 0.2 router (keep it behind your own admin guard) and logs a warning the first time it is read. The next major version will refuse to build it without the hook; that step is a breaking change and is not made here.
+- **Hook `authorizeActivityAccess(req)`** (optional for the connector, required for the router). With it, `connector.activityRouter` authorizes every request itself: `{ scope: "all" }` (or `true`) sees every row, `{ scope: "own", userId }` sees only that user's rows whatever `user_id` the query asks for, anything else is `403`, and a hook that throws is `503` with nothing read. Behind a sidecar it is `POST <base>/authorizeActivityAccess` with `{ token, ip, userAgent }`, `token` being the caller's Bearer token.
+- `connector.activity.router({ authorize })` builds the same router by hand.
 - Responses carry `Cache-Control: no-store`.
 
 ### For a host upgrading from 0.2
 
-- Nothing is required. To use the new parts: call `revokeUser` from your password-change, deactivation and logout-everywhere code; add `authorizeActivityAccess` and drop your own guard in front of `activityRouter`; list sensitive fields in `activity.redact`; check that your create routes honour `Idempotency-Key` (or turn the header off).
-- Sidecar: mount `connector.internalRouter({ secret })`, block `/internal/*` at the proxy, and pass `optional: [...]` to `createHttpHooks` for each optional hook the host serves. `examples/sidecar/server.js` shows it; `examples/sidecar/package.json` pins `#v0.3.0`.
+- **Required only if you mount `activityRouter`: add `authorizeActivityAccess`** (above). To use the rest: call `revokeUser` from your password-change, deactivation and logout-everywhere code; list sensitive fields in `activity.redact`; check that your create routes honour `Idempotency-Key` (or turn the header off).
+- Sidecar: mount `connector.internalRouter({ secret })`, block `/internal/*` at the proxy, and pass `optional: [...]` to `createHttpHooks` for each optional hook the host serves. `examples/sidecar/server.js` shows it; `examples/sidecar/package.json` pins `#v1.0.0`.
 - `test/helpers/stack.js` now holds the database test helpers; `test/revoke.dbtest.js` and `test/activity.dbtest.js` are new.
 
-No new SQL. No new dependencies. The six hook signatures and all tables are unchanged.
+No new SQL. No new dependencies. The six hook signatures and all tables are unchanged. `idempotencyKey()` keeps its `:` default in this major too: changing it would stop stored keys matching.
 
 ## 0.2.1 — 2026-12-01
 

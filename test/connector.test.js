@@ -40,7 +40,8 @@ test("createConnector refuses missing hooks, db, tools or server name", () => {
   assert.throws(() => createConnector({ db: fakeDb, hooks, tools: [], server: { name: "x" } }), /tools/);
   assert.throws(() => createConnector({ db: fakeDb, hooks, tools: [tool], server: {} }), /server.name/);
   assert.equal(connector({ activity: false }).activityRouter, null);
-  assert.ok(connector().activityRouter);
+  // 1.0: the router exists only with the hook that guards it (it was open in 0.x).
+  assert.ok(connector({ hooks: { ...hooks, authorizeActivityAccess: async () => null } }).activityRouter);
 });
 
 test("the login page refuses to be framed, and a bad client gets an error page, never a redirect", async () => {
@@ -270,26 +271,23 @@ test("an admin sees everything and may filter by user; anyone else sees only the
   });
 });
 
-test("the guarded router cannot be built without the hook; the legacy one still works and says so once", async () => {
-  const warnings = [];
-  const logger = { log() {}, error() {}, warn: (...m) => warnings.push(m.join(" ")) };
+test("without authorizeActivityAccess there is no activity router to mount: reading it throws, and nothing is served open", async () => {
   const db = recordingDb();
-  const legacy = connector({ db, logger });
-  assert.throws(() => legacy.activity.guardedRouter(), /authorize/);
-  assert.throws(() => legacy.activity.guardedRouter({ authorize: true }), /authorize/);
-  assert.equal(warnings.length, 0, "no warning for a host that never mounts the router");
-  const first = legacy.activityRouter;
-  assert.equal(legacy.activityRouter, first, "one router, however often it is read");
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /authorizeActivityAccess/);
-  await withActivity(legacy, async (get) => {
-    assert.equal((await get()).status, 200, "0.2 behaviour: open, for the host's own guard to protect");
-  });
-  assert.equal(connector({ activity: false }).activityRouter, null);
+  const c = connector({ db });
+  assert.throws(() => c.activityRouter, /authorizeActivityAccess/);
+  assert.throws(() => c.activity.router(), /authorize/);
+  assert.throws(() => c.activity.router({ authorize: true }), /authorize/);
+  assert.equal(c.activity.guardedRouter, undefined, "one way to build it");
+  // Mounting is what fails, at startup; the connector itself and the log still work without the hook.
+  assert.throws(() => express().use("/activity", c.activityRouter), /authorizeActivityAccess/);
+  assert.ok(c.mcpRouter && c.oauthRouter);
+  await c.activity.recordSafe({ event: "connect", user_id: 1, outcome: "ok" });
+  assert.match(db.queries[0].sql, /INSERT INTO mcp_activity_log/);
+  assert.deepEqual(await c.activity.list({ limit: 5 }), { rows: [], next_before_id: null });
 
-  const guarded = connector({ db, logger, hooks: { ...hooks, authorizeActivityAccess: async () => null } });
-  assert.ok(guarded.activityRouter);
-  assert.equal(warnings.length, 1, "no warning once the hook is there");
+  assert.equal(connector({ activity: false }).activityRouter, null, "no log, no router, no error");
+  const guarded = connector({ db, hooks: { ...hooks, authorizeActivityAccess: async () => null } });
+  assert.equal(guarded.activityRouter, guarded.activityRouter, "one router, however often it is read");
 });
 
 test("a store written to the 0.2 interface (no grantStillValid) still exchanges a code", async () => {

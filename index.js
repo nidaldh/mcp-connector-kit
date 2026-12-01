@@ -99,20 +99,17 @@ function createConnector(config) {
     },
   });
 
-  // Built on first read, so a host that never mounts it gets no warning.
+  // Built on first read: a host that never mounts it needs no hook for it.
   let activityRouter;
   function getActivityRouter() {
     if (!activityStore) return null;
     if (activityRouter) return activityRouter;
-    if (typeof hooks.authorizeActivityAccess === "function") {
-      activityRouter = activityStore.guardedRouter({ authorize: (req) => hooks.authorizeActivityAccess(req) });
-    } else {
-      (logger.warn || logger.error).call(
-        logger,
-        "[mcp-activity] activityRouter has no access check of its own. Add hooks.authorizeActivityAccess (it will be required in the next major version); until then keep it behind your own admin guard.",
+    if (typeof hooks.authorizeActivityAccess !== "function") {
+      throw new Error(
+        "mcp-connector-kit: activityRouter needs hooks.authorizeActivityAccess(req). There is no open activity router: the hook decides who may read the log (README, activity log).",
       );
-      activityRouter = activityStore.router();
     }
+    activityRouter = activityStore.router({ authorize: (req) => hooks.authorizeActivityAccess(req) });
     return activityRouter;
   }
 
@@ -120,10 +117,10 @@ function createConnector(config) {
     oauthRouter,
     mcpRouter,
     /**
-     * The activity log as JSON; null when the log is off. With
-     * hooks.authorizeActivityAccess it checks every request itself and pins a
-     * non-admin to their own rows. Without it (deprecated) it is open, and
-     * must be mounted behind the host's own admin guard.
+     * The activity log as JSON; null when the log is off. It authorizes every
+     * request through hooks.authorizeActivityAccess and pins a non-admin to
+     * their own rows. Reading this without that hook throws: mounting an
+     * unprotected log is refused at startup.
      */
     get activityRouter() {
       return getActivityRouter();

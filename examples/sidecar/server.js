@@ -86,7 +86,8 @@ app.use("/mcp", connector.mcpRouter);
 // The host calls POST /internal/mcp/revokeUser {"userId": "..."} with the hook
 // secret on a password change, a deactivation and "log out everywhere".
 app.use("/internal/mcp", connector.internalRouter({ secret: hookSecret }));
-// With the authorizeActivityAccess hook, the log can be served from here too:
+// The log can be served from here too, but only with the authorizeActivityAccess
+// hook (optional: [...] above): without it, reading activityRouter throws.
 // app.use("/mcp-activity", connector.activityRouter);
 app.get("/healthz", (_req, res) => res.json({ ok: true }));
 

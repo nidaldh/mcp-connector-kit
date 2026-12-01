@@ -81,9 +81,9 @@ const connector = createConnector({
 app.set("trust proxy", 1);                         // خلف Caddy / Nginx / Cloudflare
 app.use(connector.oauthRouter);                    // على الجذر: /.well-known/* و /oauth/*
 app.use("/mcp", connector.mcpRouter);
-// شاشة السجل: مع hooks.authorizeActivityAccess الـ router بيفحص الصلاحية لحاله (قسم "مين بيشوف السجل").
-// بدونها هو مفتوح، فلازم يضل خلف حماية الأدمن تبعتك زي ما هو هون:
-app.use("/api/mcp-activity", requireAdmin, connector.activityRouter);
+// شاشة السجل: الـ router بيفحص كل طلب بـ hooks.authorizeActivityAccess (قسم "مين بيشوف السجل").
+// بدون هالدالة قراءة connector.activityRouter بترمي خطأ، يعني السيرفر ما بيقوم.
+app.use("/api/mcp-activity", connector.activityRouter);
 // كل هاد قبل الـ 404 handler
 
 cron.schedule("15 3 * * *", () => connector.purgeExpired());       // تنظيف يومي
@@ -109,7 +109,7 @@ await connector.revokeUser(userId);                                // بيقطع
 
 ### دوال اختيارية
 
-الست فوق إجباريات. هدول اختياريات، والـ package بيشتغل بدونهم:
+الست فوق إجباريات. هدول اختياريات، والـ package بيشتغل بدونهم (بس `authorizeActivityAccess` شرط لتركيب `activityRouter`):
 
 | الدالة | بترجّع | وين بتنستخدم |
 |---|---|---|
@@ -375,8 +375,9 @@ app.use("/api/mcp-activity", connector.activityRouter);
 - أي رد غير هدول (`false`، `{}`، `scope` مش معروف، `own` بدون `userId`) = 403. القراءة صارمة عن قصد: شكل مش مفهوم رفض، مش موافقة.
 - إذا الدالة رمت exception الرد 503 وما بينقرأ ولا صف (fail closed).
 - **بالـ sidecar**: `createHttpHooks({ ..., optional: ["authorizeActivityAccess"] })`، والـ sidecar بيسأل المشروع على `POST <base>/authorizeActivityAccess` بالـ Bearer token تبع اللي فاتح الشاشة. فشاشة الأدمن بتطلب السجل من الـ sidecar بنفس الـ session token.
-- `connector.activity.guardedRouter({ authorize })` نفس الـ router لو بدك تبنيه بإيدك، وبيرفض ينبني بدون الدالة.
-- **بدون الدالة (قديم، deprecated):** `connector.activityRouter` لسا مفتوح زي 0.2 ولازم يضل خلف حماية الأدمن تبعتك (`app.use(path, requireAdmin, connector.activityRouter)`)، وبيكتب تحذير بالـ log أول مرة بينقرأ. بالنسخة الـ major الجاية الدالة بتصير إجبارية.
+- **الدالة إجبارية لتركيب الشاشة.** بدونها قراءة `connector.activityRouter` بترمي خطأ وقت التشغيل: ما في router مفتوح. التسجيل نفسه بيشتغل بدونها، و `connector.activity.list(filters)` بتضل للمشروع اللي بيبني شاشته بإيده (وهو المسؤول عن حمايتها).
+- `connector.activity.router({ authorize })` نفس الـ router لو بدك تبنيه بإيدك، وبيرفض ينبني بدون الدالة.
+- **جاي من 0.x؟** `app.use(path, requireAdmin, connector.activityRouter)` ما عاد يكفي: اكتب `authorizeActivityAccess` (ممكن تكون نفس فحص `requireAdmin`)، وبعدها الـ guard القديم صار زيادة.
 
 ### حجب الحقول الحساسة (redaction)
 
@@ -468,7 +469,6 @@ Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، ب�
 - **`revokeUser` ودخول بنفس اللحظة.** كود انبدّل قبل `revokeUser` بلحظة ممكن يكتب الـ refresh token تبعه بعده، فبضل شغّال. بدون `tokensValidAfter` هاد سباق مفتوح (نافذته أجزاء من الثانية)؛ معها بينرفض بأول تجديد.
 - **إعادة محاولة `revokeUser` إلها ساعة.** بعدها الـ sessions اللي ما انحذفت بتستنى `purgeExpired` (بعد `keepRevokedDays`). خلّي الإعادة بـ queue job مش يدوية.
 - **`tokensValidAfter` بتقارن بالثانية وبساعتين.** grant انعمل بنفس ثانية الـ cut-off بينرفض (المستخدم بيعيد الربط). وإذا ساعة المشروع سابقة ساعة القاعدة، ربط جديد بهالفرق بينرفض عند أول تجديد.
-- **`connector.activityRouter` بدون `authorizeActivityAccess` لسا مفتوح.** متروك هيك عشان مشاريع 0.2 ما تنكسر، مع تحذير بالـ log.
 - **مسار الـ hooks بالـ sidecar أقوى من أي اشي ثاني بالـ package.** بالـ secret لحاله بتقدر تعمل session لأي مستخدم. الـ secret لازم يضل سرّي، والمسار لازم يضل داخلي.
 - **SQL خاص بـ MySQL و MariaDB.** Postgres بده store ثاني بنفس الواجهة (`createOAuthStore`).
 

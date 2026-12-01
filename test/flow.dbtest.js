@@ -112,7 +112,10 @@ test("full connector flow", { skip }, async (t) => {
     assert.equal(host.notes.length, 1);
 
     // ---- activity log: connect events and both calls, with reason and user name
-    const log = await (await fetch(`${base}/admin/activity?limit=50`)).json();
+    // The router has no open mode any more (1.0): the listing is read as the Owner, the admin.
+    const asOwner = { headers: { authorization: `Bearer ${tokens.access_token}` } };
+    assert.equal((await fetch(`${base}/admin/activity?limit=50`)).status, 403, "nobody reads the log without the host's say-so");
+    const log = await (await fetch(`${base}/admin/activity?limit=50`, asOwner)).json();
     const calls = log.rows.filter((r) => r.event === "tool_call");
     assert.deepEqual(calls.map((r) => [r.tool, r.is_write, r.outcome, r.user_name]), [
       ["add_note", true, "ok", "Owner"],
@@ -129,7 +132,7 @@ test("full connector flow", { skip }, async (t) => {
     const refused = await (await rpc(clerk.access_token, "tools/call", { name: "add_note", arguments: { text: "x" } })).json();
     assert.equal(refused.result.isError, true);
     assert.match(refused.result.content[0].text, /Forbidden/);
-    const clerkLog = await (await fetch(`${base}/admin/activity?user_id=2&event=tool_call`)).json();
+    const clerkLog = await (await fetch(`${base}/admin/activity?user_id=2&event=tool_call`, asOwner)).json();
     assert.equal(clerkLog.rows[0].outcome, "error");
 
     // ---- refresh rotation
