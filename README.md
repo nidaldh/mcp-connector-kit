@@ -335,8 +335,10 @@ Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، ب�
 
 ```bash
 npm test                                                     # بدون قاعدة (اختبار الـ PHP بيتخطّى بدون php)
-MCP_KIT_TEST_DB_URL=mysql://user:pass@127.0.0.1:3306 npm run test:db
+MCP_KIT_TEST_DB_URL='mysql://user:pass@127.0.0.1:3306/?allowPublicKeyRetrieval=true' npm run test:db
 ```
+
+MySQL 8.4 وما بعده بيطلب `caching_sha2_password`، و `mysql2` بيرفضها على اتصال بدون TLS إلا مع `allowPublicKeyRetrieval=true` (ما في خطر على `127.0.0.1`). خلّي علامات التنصيص: zsh بيقرأ `?` كـ glob. والمستخدم لازم يكون عنده صلاحية `CREATE DATABASE`.
 
 `test/flow.dbtest.js` بيعمل قاعدة مؤقتة وبيحذفها، وبيمشي الرحلة كاملة على قاعدة حقيقية ومشروع وهمي بالذاكرة: تسجيل، دخول غلط وبعدين صح، رفض verifier غلط، كود بينحرق، طلبين بنفس اللحظة على نفس الكود (واحد بس بيربح)، client ثاني ما بيقدر يستخدم الكود، أدوات عبر loopback، أداة كتابة مرفوضة لموظف، السجل مع `reason` واسم المستخدم، تدوير الـ refresh، مستخدم موقوف، الإلغاء بأنواعه، والتنظيف.
 

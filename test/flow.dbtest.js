@@ -6,7 +6,9 @@
 // These are the rules that live in SQL and routes, which unit tests cannot
 // reach.
 //
-//   MCP_KIT_TEST_DB_URL=mysql://user:pass@127.0.0.1:3306 npm run test:db
+//   MCP_KIT_TEST_DB_URL='mysql://user:pass@127.0.0.1:3306/?allowPublicKeyRetrieval=true' npm run test:db
+//
+// allowPublicKeyRetrieval: MySQL 8.4+ (caching_sha2_password) over plain TCP.
 //
 // A throwaway database `mcpkit_test_<pid>_<ms>` is created and dropped.
 // The host side (users, sessions) is faked in memory through the six hooks.
