@@ -113,3 +113,66 @@ test("/mcp answers 503, not 401, when verifyToken throws (the host is down, the 
     assert.ok(body.error);
   });
 });
+
+test("an optional hook must be a function when given; the six stay required", () => {
+  assert.throws(() => connector({ hooks: { ...hooks, tokensValidAfter: "2027-01-01" } }), /tokensValidAfter/);
+  assert.throws(() => connector({ hooks: { ...hooks, authorizeActivityAccess: true } }), /authorizeActivityAccess/);
+  assert.ok(connector({ hooks: { ...hooks, tokensValidAfter: async () => null } }));
+  assert.deepEqual(HOOKS, ["createSession", "verifyToken", "deleteSession", "isUserActive", "findSessionIdByToken", "checkLogin"]);
+});
+
+// ---- the internal router (sidecar: the host calls the connector) -------------
+
+const INTERNAL_SECRET = "i".repeat(40);
+
+async function withInternal(c, fn) {
+  const app = express();
+  app.use("/internal/mcp", c.internalRouter({ secret: INTERNAL_SECRET }));
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const post = (path, body, secret = INTERNAL_SECRET) =>
+    fetch(`http://127.0.0.1:${server.address().port}/internal/mcp/${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(secret === null ? {} : { "X-MCP-Hook-Secret": secret }) },
+      body: JSON.stringify(body),
+    });
+  try {
+    await fn(post);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("the internal router refuses to exist without a real secret", () => {
+  const c = connector();
+  assert.throws(() => c.internalRouter(), /secret/);
+  assert.throws(() => c.internalRouter({ secret: "short" }), /secret/);
+  assert.throws(() => c.internalRouter({ secret: "x".repeat(31) }), /secret/);
+});
+
+test("the internal router answers nothing without the shared secret, before it reads the body", async () => {
+  const queries = [];
+  const c = connector({ db: { query: async (sql) => (queries.push(sql), [[]]) } });
+  await withInternal(c, async (post) => {
+    for (const secret of [null, "", "wrong", INTERNAL_SECRET.slice(1), `${INTERNAL_SECRET}x`]) {
+      const r = await post("revokeUser", { userId: "5" }, secret);
+      assert.equal(r.status, 403, JSON.stringify(secret));
+      assert.deepEqual(await r.json(), { error: "forbidden" });
+    }
+    assert.equal((await post("revokeUser", "{not json", "wrong")).status, 403);
+    assert.equal(queries.length, 0);
+    assert.equal((await post("nope", {})).status, 404);
+  });
+});
+
+test("the internal revokeUser refuses a missing or malformed user id", async () => {
+  const queries = [];
+  const c = connector({ db: { query: async (sql) => (queries.push(sql), [[]]) } });
+  await withInternal(c, async (post) => {
+    for (const body of [{}, { userId: "" }, { userId: null }, { userId: { a: 1 } }, { userId: "x".repeat(65) }, { userId: "5", deleteSessions: "no" }, []]) {
+      assert.equal((await post("revokeUser", body)).status, 400, JSON.stringify(body));
+    }
+    assert.equal(queries.length, 0);
+  });
+});

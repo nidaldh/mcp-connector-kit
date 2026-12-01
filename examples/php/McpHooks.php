@@ -36,6 +36,29 @@ declare(strict_types=1);
  *   checkLogin           {action, fields, ip, userAgent} ['userId' => ...] or ['error' => ..., 'step' => ..., 'notice' => ..., 'values' => [...]]
  *                                                       (null, false and [] read as an empty outcome: "bad login")
  *
+ * Optional hooks. Implement one only together with createHttpHooks({ optional: ['<name>'] })
+ * on the sidecar; without that it is never called.
+ *
+ *   tokensValidAfter        {userId}               when this user's connector grants stopped being valid
+ *                                                  (password change, "log out everywhere"), or null for never.
+ *                                                  Return EPOCH SECONDS ($dt->getTimestamp()) or an ISO 8601
+ *                                                  string with a zone ($dt->format(DATE_ATOM)). Milliseconds,
+ *                                                  0 and a zone-less 'Y-m-d H:i:s' are refused. A refresh of a
+ *                                                  grant issued at or before it is refused and its session ended.
+ *   authorizeActivityAccess {token, ip, userAgent} who may read the activity log through the sidecar. `token`
+ *                                                  is the request's Bearer token (the caller's session token) or
+ *                                                  null. Return ['scope' => 'all'] for an admin, ['scope' => 'own',
+ *                                                  'userId' => ...] for a user who may see only their own rows, or
+ *                                                  null to refuse. A throw refuses too.
+ *
+ * The other direction (this app calling the sidecar) is one request: on a
+ * password change, a deactivation or "log out everywhere",
+ *
+ *   POST <sidecar>/internal/mcp/revokeUser   X-MCP-Hook-Secret: <secret>
+ *   {"userId": "5"}                          → 200 {"result": {...}}, anything else: retry
+ *
+ * ends every connector grant of that user (README, "Revoking a user").
+ *
  * SECURITY: this endpoint can mint a session for any user id. Never route it
  * publicly: block /internal/mcp-hooks/* at the reverse proxy (the proxy sends
  * "everything else" to this app, and that must not include this path),
@@ -46,6 +69,8 @@ declare(strict_types=1);
 final class McpHooks
 {
     public const HOOKS = ['createSession', 'verifyToken', 'deleteSession', 'isUserActive', 'findSessionIdByToken', 'checkLogin'];
+    /** Served only if implemented, and called only if the sidecar asks: createHttpHooks({ optional: [...] }). */
+    public const OPTIONAL_HOOKS = ['tokensValidAfter', 'authorizeActivityAccess'];
     public const SECRET_HEADER = 'X-MCP-Hook-Secret';
     public const MIN_SECRET_LENGTH = 32;
 
@@ -65,7 +90,7 @@ final class McpHooks
         if ($givenSecret === null || !hash_equals($secret, $givenSecret)) {
             return [403, ['error' => 'forbidden']];
         }
-        if (!in_array($hook, self::HOOKS, true) || !isset($impl[$hook])) {
+        if (!in_array($hook, array_merge(self::HOOKS, self::OPTIONAL_HOOKS), true) || !isset($impl[$hook])) {
             return [404, ['error' => 'unknown hook']];
         }
         $args = json_decode($rawBody, true);

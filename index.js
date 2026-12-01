@@ -25,13 +25,14 @@ const loginPage = require("./lib/loginPage");
 const { makeApi, toolError } = require("./lib/apiClient");
 const { memoryRateLimit } = require("./lib/rateLimit");
 
-const { HOOKS, validateHooks } = require("./lib/hooks");
+const { HOOKS, OPTIONAL_HOOKS, validateHooks } = require("./lib/hooks");
+const { createInternalRouter } = require("./lib/internalRouter");
 const { createHttpHooks, SECRET_HEADER } = require("./lib/httpHooks");
 
 /**
  * @param {object} config
  * @param {{query: Function}} config.db        mysql2-style pool
- * @param {object} config.hooks                the six host functions (README "Hooks")
+ * @param {object} config.hooks                the six host functions, plus the optional ones (README "Hooks")
  * @param {Array}  config.tools                built with defineTool()
  * @param {object} config.server               { name, title, version, instructions }
  * @param {string} [config.publicOrigin]       e.g. process.env.PUBLIC_API_ORIGIN; set it in production
@@ -105,6 +106,18 @@ function createConnector(config) {
     activityRouter: activityStore ? activityStore.router() : null,
     activity: activityStore,
     store,
+    /**
+     * Ends every connector grant of one user (refresh tokens, unused codes
+     * and their sessions). Call it on a password change, a deactivation and
+     * "log out everywhere". Throws if the database or a hook fails: call again.
+     */
+    revokeUser: (userId, opts) => store.revokeUser(userId, opts),
+    /**
+     * For a host that is not this process: POST <mount>/revokeUser with the
+     * hook secret (lib/internalRouter.js). Mount it on a path the reverse
+     * proxy does not route.
+     */
+    internalRouter: (opts = {}) => createInternalRouter({ store, logger, ...opts }),
     /** Run daily: deletes expired codes and dead refresh tokens. */
     purgeExpired: (opts) => store.purgeExpired(opts),
   };
@@ -113,7 +126,9 @@ function createConnector(config) {
 module.exports = {
   createConnector,
   HOOKS,
+  OPTIONAL_HOOKS,
   validateHooks,
+  createInternalRouter,
   createHttpHooks,
   SECRET_HEADER,
   defineTool: tools.defineTool,
