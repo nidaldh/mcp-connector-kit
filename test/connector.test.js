@@ -176,3 +176,118 @@ test("the internal revokeUser refuses a missing or malformed user id", async () 
     assert.equal(queries.length, 0);
   });
 });
+
+// ---- who may read the activity log -------------------------------------------
+
+async function withActivity(c, fn) {
+  const app = express();
+  app.use("/activity", c.activityRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  try {
+    await fn((qs = "", headers = {}) => fetch(`http://127.0.0.1:${server.address().port}/activity${qs}`, { headers }));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+function recordingDb() {
+  const queries = [];
+  return { queries, query: async (sql, params) => (queries.push({ sql, params }), [[]]) };
+}
+
+test("with authorizeActivityAccess the router lets nobody in unless the hook says who they are", async () => {
+  const db = recordingDb();
+  let answer;
+  const c = connector({ db, hooks: { ...hooks, authorizeActivityAccess: async () => answer } });
+  await withActivity(c, async (get) => {
+    for (const no of [null, undefined, false, "yes", 1, {}, [], { scope: "admin" }, { scope: "own" }, { scope: "own", userId: "" }, { scope: "own", userId: "a b" }, { scope: "own", userId: { $ne: 1 } }, { all: true }]) {
+      answer = no;
+      const r = await get("?user_id=9");
+      assert.equal(r.status, 403, JSON.stringify(no));
+      assert.deepEqual(await r.json(), { error: "Forbidden." });
+    }
+    assert.equal(db.queries.length, 0, "a refused request never reaches the table");
+  });
+});
+
+test("the activity router fails closed when the hook throws: 503, no rows, no query", async () => {
+  const db = recordingDb();
+  const c = connector({
+    db,
+    hooks: {
+      ...hooks,
+      authorizeActivityAccess: async () => {
+        throw new Error("host down");
+      },
+    },
+  });
+  await withActivity(c, async (get) => {
+    const r = await get();
+    assert.equal(r.status, 503);
+    assert.ok(r.headers.get("retry-after"));
+    assert.equal((await r.json()).rows, undefined);
+    assert.equal(db.queries.length, 0);
+  });
+});
+
+test("an admin sees everything and may filter by user; anyone else sees only their own rows, whatever they ask for", async () => {
+  const db = recordingDb();
+  const seen = [];
+  const c = connector({
+    db,
+    hooks: {
+      ...hooks,
+      authorizeActivityAccess: async (req) => {
+        seen.push(req.get("authorization"));
+        if (req.get("authorization") === "Bearer admin") return { scope: "all" };
+        if (req.get("authorization") === "Bearer legacy-admin") return true;
+        if (req.get("authorization") === "Bearer clerk") return { scope: "own", userId: 7 };
+        return null;
+      },
+    },
+  });
+  await withActivity(c, async (get) => {
+    const admin = await get("", { authorization: "Bearer admin" });
+    assert.equal(admin.status, 200);
+    assert.equal(admin.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await admin.json(), { rows: [], next_before_id: null });
+    assert.ok(!/user_id = \?/.test(db.queries[0].sql), "no user filter for an admin");
+
+    await get("?user_id=9", { authorization: "Bearer legacy-admin" });
+    assert.deepEqual(db.queries[1].params.slice(0, 1), ["9"], "an admin's own filter is honoured");
+
+    for (const qs of ["", "?user_id=9", "?user_id=9&user_id=1", "?user_id[]=9", "?tool=x&user_id=1"]) {
+      db.queries.length = 0;
+      assert.equal((await get(qs, { authorization: "Bearer clerk" })).status, 200);
+      assert.match(db.queries[0].sql, /l\.user_id = \?/, qs);
+      assert.ok(db.queries[0].params.includes("7"), qs);
+      assert.ok(!db.queries[0].params.includes("9") && !db.queries[0].params.includes("1"), `${qs}: only the caller's own id reaches SQL`);
+    }
+    assert.equal((await get("", { authorization: "Bearer nobody" })).status, 403);
+    assert.deepEqual(seen.slice(0, 2), ["Bearer admin", "Bearer legacy-admin"], "the hook gets the request");
+  });
+});
+
+test("the guarded router cannot be built without the hook; the legacy one still works and says so once", async () => {
+  const warnings = [];
+  const logger = { log() {}, error() {}, warn: (...m) => warnings.push(m.join(" ")) };
+  const db = recordingDb();
+  const legacy = connector({ db, logger });
+  assert.throws(() => legacy.activity.guardedRouter(), /authorize/);
+  assert.throws(() => legacy.activity.guardedRouter({ authorize: true }), /authorize/);
+  assert.equal(warnings.length, 0, "no warning for a host that never mounts the router");
+  const first = legacy.activityRouter;
+  assert.equal(legacy.activityRouter, first, "one router, however often it is read");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /authorizeActivityAccess/);
+  await withActivity(legacy, async (get) => {
+    assert.equal((await get()).status, 200, "0.2 behaviour: open, for the host's own guard to protect");
+  });
+  assert.equal(connector({ activity: false }).activityRouter, null);
+
+  const guarded = connector({ db, logger, hooks: { ...hooks, authorizeActivityAccess: async () => null } });
+  assert.ok(guarded.activityRouter);
+  assert.equal(warnings.length, 1, "no warning once the hook is there");
+});

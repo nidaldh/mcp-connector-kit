@@ -79,3 +79,47 @@ test("a token the host rejects is 401; a host that is down is 503", async () => 
     assert.equal((await rpc(base, "good", { jsonrpc: "2.0", id: 1, method: "ping" })).status, 503);
   });
 });
+
+test("the activity log behind a sidecar asks the host who the caller is, and fails closed", async () => {
+  const host = express();
+  host.use(express.json());
+  const asked = [];
+  let hostDown = false;
+  host.post("/internal/mcp-hooks/:hook", (req, res) => {
+    if (hostDown) return res.status(502).json({ error: "bad gateway" });
+    if (req.get(SECRET_HEADER) !== SECRET) return res.status(403).json({ error: "bad secret" });
+    if (req.params.hook !== "authorizeActivityAccess") return res.status(404).json({ error: "unknown hook" });
+    asked.push(req.body);
+    const by = { "admin-token": { scope: "all" }, "clerk-token": { scope: "own", userId: 7 } };
+    return res.json({ result: by[req.body.token] ?? null });
+  });
+  const hostServer = await listen(host);
+  const queries = [];
+  const connector = createConnector({
+    db: { query: async (sql, params) => (queries.push({ sql, params }), [[]]) },
+    hooks: createHttpHooks({ base: `http://127.0.0.1:${hostServer.address().port}/internal/mcp-hooks`, secret: SECRET, optional: ["authorizeActivityAccess"] }),
+    tools: [defineTool({ name: "whoami", description: "who", handler: async () => 1 })],
+    server: { name: "demo" },
+    api: { base: "http://127.0.0.1:1" },
+    logger: quiet,
+  });
+  const side = express();
+  side.use("/mcp-activity", connector.activityRouter);
+  const sideServer = await listen(side);
+  const get = (qs, token) => fetch(`http://127.0.0.1:${sideServer.address().port}/mcp-activity${qs}`, { headers: token ? { authorization: `Bearer ${token}`, "user-agent": "UA/1" } : {} });
+  try {
+    assert.equal((await get("", "admin-token")).status, 200);
+    assert.deepEqual({ ...asked[0], ip: typeof asked[0].ip }, { token: "admin-token", ip: "string", userAgent: "UA/1" });
+    assert.equal((await get("?user_id=1", "clerk-token")).status, 200);
+    assert.ok(queries[1].params.includes("7") && !queries[1].params.includes("1"), "a non-admin is pinned to their own rows");
+    assert.equal((await get("", "stranger")).status, 403);
+    assert.equal((await get("", null)).status, 403);
+    assert.equal(asked[3].token, null);
+    hostDown = true;
+    assert.equal((await get("", "admin-token")).status, 503);
+    assert.equal(queries.length, 2, "nothing was read for the refused or failed requests");
+  } finally {
+    await new Promise((r) => sideServer.close(r));
+    await new Promise((r) => hostServer.close(r));
+  }
+});
