@@ -134,6 +134,15 @@ test("false and [] from PHP mean 'no session' for verifyToken and findSessionIdB
   }
 });
 
+test("null, false and [] from checkLogin read as an empty outcome (bad login), like a native null", async () => {
+  for (const nothing of [null, false, []]) {
+    await withHost(() => ok(nothing), async (base) => {
+      const hooks = createHttpHooks({ base, secret: SECRET });
+      assert.deepEqual(await hooks.checkLogin({ action: "password", fields: {} }), {}, `checkLogin got ${JSON.stringify(nothing)}`);
+    });
+  }
+});
+
 test("takes PHP's encoding of empty arrays and nulls the way PHP sends them", async () => {
   const answers = {
     verifyToken: ok(null),
@@ -160,6 +169,11 @@ test("fails closed on a malformed answer", async () => {
     ["verifyToken", { raw: "<html>oops</html>" }],
     ["verifyToken", { json: null }],
     ["checkLogin", ok("ok")],
+    ["checkLogin", ok(true)],
+    ["checkLogin", ok([1])],
+    ["checkLogin", ok(0)],
+    ["checkLogin", { json: null }],
+    ["checkLogin", { json: {} }],
   ];
   for (const [hook, answer] of bad) {
     await withHost(() => answer, async (base) => {
@@ -182,6 +196,45 @@ test("a non-2xx answer throws without leaking the secret or the token", async ()
       });
     });
   }
+});
+
+test("a non-200 answer releases its socket at once, not at the timeout", async () => {
+  // A host failing under load answers 500 and may keep streaming. The body
+  // must be cancelled, or undici holds the socket until the abort fires.
+  let closed;
+  const socketClosed = new Promise((resolve) => (closed = resolve));
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.on("close", closed);
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.write('{"error":"busy"'); // never ended
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}/h`;
+  try {
+    const hooks = createHttpHooks({ base, secret: SECRET, timeoutMs: 10_000 });
+    await assert.rejects(hooks.isUserActive(1), /hook isUserActive failed: HTTP 500/);
+    const outcome = await Promise.race([
+      socketClosed.then(() => "closed"),
+      new Promise((resolve) => setTimeout(() => resolve("still open"), 1000)),
+    ]);
+    assert.equal(outcome, "closed", "the host's socket must close well before timeoutMs");
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("a non-200 answer from a fetchImpl with a Node stream body still releases it", async () => {
+  // node-fetch and similar give a Readable (destroy), not a web stream (cancel).
+  const { Readable } = require("node:stream");
+  const body = new Readable({ read() {} });
+  const fetchImpl = async () => ({ status: 500, body });
+  const hooks = createHttpHooks({ base: "http://127.0.0.1:1/h", secret: SECRET, fetchImpl });
+  await assert.rejects(hooks.isUserActive(1), /hook isUserActive failed: HTTP 500/);
+  assert.equal(body.destroyed, true);
 });
 
 test("does not follow a redirect (the secret and tokens stay on the host)", async () => {

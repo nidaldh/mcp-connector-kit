@@ -326,7 +326,7 @@ test("full connector flow", { skip }, async (t) => {
 // turn a revocation into a silent no-op. Hooks are swapped for throwing ones
 // one step at a time.
 test("a failing host never burns a refresh token or drops a revocation", { skip }, async () => {
-  const { db, host, base, form, rpc, stop } = await startStack();
+  const { db, host, base, connector, form, rpc, stop } = await startStack();
   const real = { ...host.hooks };
   const hostDown = (name, { times = Infinity } = {}) => {
     let left = times;
@@ -475,6 +475,39 @@ test("a failing host never burns a refresh token or drops a revocation", { skip 
 
     // ---- an unknown token is still not an error
     assert.equal((await revoke("garbage")).status, 200);
+
+    // ---- a rotated session whose delete failed is not forgotten by purge: purge
+    // retries the delete before dropping the revoked row (the only proof the
+    // session was the connector's), and keeps the row while the host is down.
+    const leak = async () => {
+      const g = await connect();
+      hostDown("deleteSession", { times: 1 });
+      assert.equal((await refresh(g.refresh_token)).status, 200);
+      restore();
+      assert.equal((await rpc(g.access_token, "ping")).status, 200, "the failed best-effort delete left the old session alive");
+      return g;
+    };
+    const g = await leak();
+    const h = await leak();
+    await db.pool.query("UPDATE oauth_refresh_tokens SET revoked_at = NOW() - INTERVAL 8 DAY WHERE revoked_at IS NOT NULL");
+
+    let purgeCalls = 0;
+    host.hooks.deleteSession = async () => {
+      purgeCalls++;
+      throw new Error("host down (deleteSession)");
+    };
+    await connector.purgeExpired(); // must not throw because the host is down
+    restore();
+    assert.equal(purgeCalls, 1, "purge stops at the first failure instead of waiting out a timeout per row");
+    assert.equal((await rpc(g.access_token, "ping")).status, 200);
+    assert.equal((await revoke(h.access_token)).status, 200);
+    assert.equal((await rpc(h.access_token, "ping")).status, 401, "a purge that could not reach the host kept the row, so revoke still owns the session");
+
+    const purged = await connector.purgeExpired();
+    assert.equal((await rpc(g.access_token, "ping")).status, 401, "purge ended the leaked session before forgetting its row");
+    assert.ok(purged.refreshTokens >= 2);
+    const [[{ dead }]] = await db.pool.query("SELECT COUNT(*) AS dead FROM oauth_refresh_tokens WHERE revoked_at < NOW() - INTERVAL 7 DAY");
+    assert.equal(Number(dead), 0, "every aged revoked row went once its session was ended");
   } finally {
     restore();
     await stop();

@@ -14,7 +14,8 @@ test("verifyPkce accepts the S256 pair and rejects anything else", () => {
   const challenge = challengeFor(verifier);
   assert.equal(core.verifyPkce(verifier, challenge), true);
   assert.equal(core.verifyPkce(verifier + "x", challenge), false);
-  assert.equal(core.verifyPkce(verifier, challenge.slice(0, -1) + "A"), false);
+  const last = challenge.at(-1) === "A" ? "B" : "A"; // a fixed "A" equals the real last char 1 time in 16
+  assert.equal(core.verifyPkce(verifier, challenge.slice(0, -1) + last), false);
   // plain method (verifier === challenge) must not pass
   assert.equal(core.verifyPkce(verifier, verifier), false);
   // too short a verifier

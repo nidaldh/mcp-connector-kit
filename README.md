@@ -95,7 +95,7 @@ cron.schedule("15 3 * * *", () => connector.purgeExpired());       // تنظيف
 |---|---|---|
 | `createSession(userId, { label, ip })` | `{ sessionId, token }` | بعد تبديل الكود وبكل تجديد. `label` هو `"MCP: Claude"`، خزّنه كـ user agent عشان تبين الـ session بقائمة الجلسات. الـ `token` لازم يقبله الـ middleware كـ Bearer |
 | `verifyToken(token)` | `{ user, sessionId, userAgent }` أو `null` | بكل `POST /mcp`. لازم تفحص إن الـ session موجودة وما انتهت وإن المستخدم فعّال. `user.id` إجباري، والباقي بيوصل للأدوات كـ `ctx.user`. `null` بيعني 401، أما إذا الدالة رمت exception فالرد 503 مع `Retry-After`، لأن تعطّل المشروع ما بيعني إن الـ token مات |
-| `deleteSession(sessionId)` | — | تدوير الـ refresh والإلغاء. ممكن تنستدعى مرتين لنفس الـ id (إعادة محاولة بعد فشل)، فـ session مش موجودة لازم تكون no-op مش exception |
+| `deleteSession(sessionId)` | — | تدوير الـ refresh والإلغاء، و `purgeExpired` لكل صف ملغي عمره أكثر من `keepRevokedDays` قبل ما يمسحه (عادةً الـ session محذوفة أصلاً). إذا فشلت، التنظيف بيوقف وبيخلّي الصفوف الملغية للمرة الجاية. عشان هيك الـ session id ما لازم يرجع ينستخدم لـ session ثانية، لأن الاستدعاء ممكن يجي بعد أيام وبينهي الـ session الغلط. ممكن تنستدعى مرتين لنفس الـ id (إعادة محاولة بعد فشل)، فـ session مش موجودة لازم تكون no-op مش exception |
 | `isUserActive(userId)` | `boolean` | قبل كل تجديد |
 | `findSessionIdByToken(token)` | `sessionId` أو `null` | `/oauth/revoke` لما ينبعت access token. الـ package بيلغي بس الـ sessions اللي انعملت لـ connector، وما بيلمس session المتصفح. لـ token غلط أو مش معروف رجّع `null` وما ترمي: الـ exception معناها المشروع واقع، والرد 503 |
 | `checkLogin({ action, fields, ip, req })` | `{ userId }` أو `{ error, step?, notice?, values? }` | `POST /oauth/authorize`. `fields` هي حقول الفورم بدون حقول OAuth. ارمي exception لخطأ سيرفر |
@@ -185,10 +185,10 @@ const connector = createConnector({
 |---|---|---|
 | `createSession` | `{userId, label, ip}` | `{sessionId, token}` |
 | `verifyToken` | `{token}` | `{user: {id, ...}, sessionId, userAgent}` أو `null` (و `false` أو `[]` بيعتبروا `null`) |
-| `deleteSession` | `{sessionId}` | أي اشي (بيتجاهله). ممكن يوصل مرتين لنفس الـ id، فـ session مش موجودة no-op |
+| `deleteSession` | `{sessionId}` | أي اشي (بيتجاهله). ممكن يوصل مرتين لنفس الـ id (إعادة محاولة، أو التنظيف اليومي)، فـ session مش موجودة no-op |
 | `isUserActive` | `{userId}` | `true` أو `false` حرفياً. `1` أو `"true"` بيعتبر فشل |
 | `findSessionIdByToken` | `{token}` | الـ session id أو `null` (و `false` أو `[]` بيعتبروا `null`). لـ token غلط رجّع `null` وما ترمي، وإلا الإلغاء بيرد 503 |
-| `checkLogin` | `{action, fields, ip, userAgent}` | `{userId}` أو `{error, step, notice, values}` |
+| `checkLogin` | `{action, fields, ip, userAgent}` | `{userId}` أو `{error, step, notice, values}`. و `null` أو `false` أو `[]` بيعتبروا `{}`: دخول غلط، زي ما الـ hook بـ Node بترجّع `null` |
 
 - كل مفتاح بالـ body موجود دايماً، وقيمته `null` إذا مش معروف. الـ ids بتوصل **نصوص** (`"5"` مش `5`)، لأن الـ store بيخزّنها `varchar`. حوّلها قبل ما تمررها لدالة PHP typed.
 - **`verifyToken` ما بترمي أبداً لـ token غلط.** رجّع `null`. الـ exception أو الـ 500 بيعتبرهم الـ sidecar "المشروع واقع" وبيرد 503، فالـ client ما بيعرف إنه لازم يعيد الربط.
@@ -325,7 +325,7 @@ Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، ب�
 - **ما في كشف لإعادة استخدام refresh token.** القديم بعد التدوير بينرفض بس، وما بيلغي الأزواج الجديدة.
 - **الـ annotations تلميح، مش حماية.** Claude و ChatGPT عادةً بيطلبوا تأكيد قبل أداة كتابة، بس هاد قرار الـ client، والمستخدم بيقدر يختار "اسمح دايماً". ونتائج الأدوات فيها نصوص من مصدر خارجي ممكن تحاول توجّه النموذج. خلّي أدوات الكتابة قليلة، وكل وحدة محمية بالـ route نفسه (صلاحية، حدود، idempotency).
 - **جدول `oauth_clients` ما بيتنظّف.** أي حدا بيقدر يسجّل client (10 بالدقيقة لكل IP).
-- **التدوير مش ذرّي مع المشروع بالكامل.** إذا `createSession` انتهى وقتها بس المشروع عمل الـ session فعلاً، بتضل session يتيمة ما حدا معه الـ token تبعها (بتبين بقائمة الجلسات لحد ما تنتهي). وحذف الـ session القديمة بعد التدوير محاولة وحدة: إذا فشل بهديك اللحظة، الـ access token القديم بضل شغّال لحد ما المشروع ينهي الـ session. الحل الكامل بده idempotency key بـ `createSession`، وهاد تغيير بتوقيع الـ hook (major).
+- **التدوير مش ذرّي مع المشروع بالكامل.** إذا `createSession` انتهى وقتها بس المشروع عمل الـ session فعلاً، بتضل session يتيمة ما حدا معه الـ token تبعها (بتبين بقائمة الجلسات لحد ما تنتهي). وحذف الـ session القديمة بعد التدوير محاولة وحدة: إذا فشل بهديك اللحظة، الـ access token القديم بضل شغّال لحد ما `purgeExpired` يعيد محاولة الحذف قبل ما يمسح الصف الملغي (بعد `keepRevokedDays`، وإذا المشروع لسا واقع بيخلّي الصف للمرة الجاية). بس الصف اللي خلص عمره (90 يوم) بينمسح بكل الأحوال، وبعدها `/oauth/revoke` بيعتبر الـ session تبعه session متصفح وما بيلغيها. ونفس الاشي لـ session ما انلغت وعاشت عند المشروع أكثر من الـ refresh token تبعها. الحل الكامل بده idempotency key بـ `createSession`، وهاد تغيير بتوقيع الـ hook (major).
 - **مسار الـ hooks بالـ sidecar أقوى من أي اشي ثاني بالـ package.** بالـ secret لحاله بتقدر تعمل session لأي مستخدم. الـ secret لازم يضل سرّي، والمسار لازم يضل داخلي.
 - **SQL خاص بـ MySQL و MariaDB.** Postgres بده store ثاني بنفس الواجهة (`createOAuthStore`).
 
