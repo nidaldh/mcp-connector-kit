@@ -38,6 +38,7 @@ const { createHttpHooks, SECRET_HEADER } = require("./lib/httpHooks");
  * @param {object} [config.oauth]              { scope, resourceName, accessTtlSeconds, refreshTtlMs, codeTtlMs }
  * @param {object} [config.loginPage]          { appName, locale, texts, identifierType, style, render }
  * @param {object} [config.api]                { base, timeoutMs, appName, messages }
+ * @param {object} [config.idempotency]       { header, prefix, separator } for a write tool's automatic key
  * @param {object|false} [config.activity]     { resolveUserName } or false to turn the log off
  * @param {Function} [config.rateLimit]        ({ windowMs, max }) => middleware
  * @param {string} [config.mcpPath]            where the host mounts mcpRouter (default "/mcp")
@@ -85,6 +86,7 @@ function createConnector(config) {
     serverInfo: { name: server.name, ...(server.title ? { title: server.title } : {}), version: server.version || "1.0.0" },
     instructions,
     api: { appName, ...api },
+    idempotency: config.idempotency,
     publicOrigin,
     mcpPath,
     realm: server.name,
