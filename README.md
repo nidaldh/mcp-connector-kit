@@ -81,7 +81,9 @@ const connector = createConnector({
 app.set("trust proxy", 1);                         // خلف Caddy / Nginx / Cloudflare
 app.use(connector.oauthRouter);                    // على الجذر: /.well-known/* و /oauth/*
 app.use("/mcp", connector.mcpRouter);
-app.use("/api/mcp-activity", connector.activityRouter); // بيفحص الصلاحية بـ hooks.authorizeActivityAccess (تحت)
+// شاشة السجل: مع hooks.authorizeActivityAccess الـ router بيفحص الصلاحية لحاله (قسم "مين بيشوف السجل").
+// بدونها هو مفتوح، فلازم يضل خلف حماية الأدمن تبعتك زي ما هو هون:
+app.use("/api/mcp-activity", requireAdmin, connector.activityRouter);
 // كل هاد قبل الـ 404 handler
 
 cron.schedule("15 3 * * *", () => connector.purgeExpired());       // تنظيف يومي

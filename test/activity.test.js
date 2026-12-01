@@ -250,3 +250,9 @@ test("redaction rules are checked at startup", () => {
   assert.throws(() => a.toolRedaction({ fields: "pin" }), /redact/);
   assert.throws(() => a.toolRedaction(() => {}), /redact/);
 });
+
+test("a key named __proto__ is kept in the row like any other, and can be redacted", () => {
+  const args = JSON.parse('{"__proto__": {"password": "hunter22"}, "a": 1}');
+  const row = a.buildToolCallEntry(writeCall({ args, text: "{}", value: {} }), who, red(["password"]));
+  assert.equal(row.arguments, '{"__proto__":{"password":"[REDACTED]"},"a":1}');
+});

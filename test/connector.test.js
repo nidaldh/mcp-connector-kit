@@ -291,3 +291,30 @@ test("the guarded router cannot be built without the hook; the legacy one still 
   assert.ok(guarded.activityRouter);
   assert.equal(warnings.length, 1, "no warning once the hook is there");
 });
+
+test("a store written to the 0.2 interface (no grantStillValid) still exchanges a code", async () => {
+  const { createOAuthRouter, memoryRateLimit } = require("..");
+  const crypto = require("crypto");
+  const verifier = "v".repeat(50);
+  const store = {
+    getClient: async () => ({ client_id: "c1", client_name: "Claude", redirect_uris: [] }),
+    consumeCode: async () => ({ client_id: "c1", user_id: "5", redirect_uri: "https://x/cb", code_challenge: crypto.createHash("sha256").update(verifier).digest("base64url"), scope: "mcp" }),
+    issueTokens: async () => ({ access_token: "a", token_type: "Bearer", refresh_token: "r" }),
+  };
+  const app = express();
+  app.use(createOAuthRouter({ store, hooks, rateLimit: memoryRateLimit, logger: quiet }));
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code: "x", code_verifier: verifier, client_id: "c1" }).toString(),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).access_token, "a");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
