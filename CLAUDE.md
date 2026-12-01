@@ -23,8 +23,12 @@ activity log, security rules, known limits. Read it before changing anything.
 
 ```bash
 npm test                                                           # unit tests, no DB
-MCP_KIT_TEST_DB_URL=mysql://user:pass@127.0.0.1:3306 npm run test:db  # full flow on a throwaway DB
+MCP_KIT_TEST_DB_URL='mysql://user:pass@127.0.0.1:3306/?allowPublicKeyRetrieval=true' npm run test:db  # full flow on a throwaway DB
 ```
+
+MySQL 8.4+ authenticates with `caching_sha2_password`, which mysql2 refuses
+over plain TCP without `allowPublicKeyRetrieval=true` (fine on loopback). Keep
+the quotes: zsh treats an unquoted `?` as a glob. The user needs `CREATE DATABASE`.
 
 A new test file must match `test/*.test.js` (no DB) or `test/*.dbtest.js`
 (needs `MCP_KIT_TEST_DB_URL`; skipped without it). Any change to OAuth, the

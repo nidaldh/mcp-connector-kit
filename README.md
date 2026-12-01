@@ -1,6 +1,6 @@
 # mcp-connector-kit
 
-Connector واحد (MCP server بعيد مع OAuth 2.1) لأي مشروع Express عنده sessions على السيرفر. نفس الرابط بيشتغل مع **Claude** (Custom Connectors) ومع **ChatGPT** (Apps / Developer mode).
+Connector واحد (MCP server بعيد مع OAuth 2.1) لأي مشروع Express عنده sessions على السيرفر، أو لمشروع مش Node (مثلاً PHP) كـ sidecar جنبه (القسم «مشروع مش Node» تحت). نفس الرابط بيشتغل مع **Claude** (Custom Connectors) ومع **ChatGPT** (Apps / Developer mode).
 
 الهدف: كل مشاريعك بتستخدم نفس الكود. أي إصلاح بالـ OAuth أو البروتوكول أو سجل الحركات بينعمل هون مرة وحدة، وكل مشروع بياخده بتحديث رقم النسخة. المشروع نفسه بيكتب بس شغلتين: **ست دوال ربط** و**قائمة الأدوات**.
 
@@ -94,10 +94,10 @@ cron.schedule("15 3 * * *", () => connector.purgeExpired());       // تنظيف
 | الدالة | بترجّع | وين بتنستخدم |
 |---|---|---|
 | `createSession(userId, { label, ip })` | `{ sessionId, token }` | بعد تبديل الكود وبكل تجديد. `label` هو `"MCP: Claude"`، خزّنه كـ user agent عشان تبين الـ session بقائمة الجلسات. الـ `token` لازم يقبله الـ middleware كـ Bearer |
-| `verifyToken(token)` | `{ user, sessionId, userAgent }` أو `null` | بكل `POST /mcp`. لازم تفحص إن الـ session موجودة وما انتهت وإن المستخدم فعّال. `user.id` إجباري، والباقي بيوصل للأدوات كـ `ctx.user` |
-| `deleteSession(sessionId)` | — | تدوير الـ refresh والإلغاء |
+| `verifyToken(token)` | `{ user, sessionId, userAgent }` أو `null` | بكل `POST /mcp`. لازم تفحص إن الـ session موجودة وما انتهت وإن المستخدم فعّال. `user.id` إجباري، والباقي بيوصل للأدوات كـ `ctx.user`. `null` بيعني 401، أما إذا الدالة رمت exception فالرد 503 مع `Retry-After`، لأن تعطّل المشروع ما بيعني إن الـ token مات |
+| `deleteSession(sessionId)` | — | تدوير الـ refresh والإلغاء. ممكن تنستدعى مرتين لنفس الـ id (إعادة محاولة بعد فشل)، فـ session مش موجودة لازم تكون no-op مش exception |
 | `isUserActive(userId)` | `boolean` | قبل كل تجديد |
-| `findSessionIdByToken(token)` | `sessionId` أو `null` | `/oauth/revoke` لما ينبعت access token. الـ package بيلغي بس الـ sessions اللي انعملت لـ connector، وما بيلمس session المتصفح |
+| `findSessionIdByToken(token)` | `sessionId` أو `null` | `/oauth/revoke` لما ينبعت access token. الـ package بيلغي بس الـ sessions اللي انعملت لـ connector، وما بيلمس session المتصفح. لـ token غلط أو مش معروف رجّع `null` وما ترمي: الـ exception معناها المشروع واقع، والرد 503 |
 | `checkLogin({ action, fields, ip, req })` | `{ userId }` أو `{ error, step?, notice?, values? }` | `POST /oauth/authorize`. `fields` هي حقول الفورم بدون حقول OAuth. ارمي exception لخطأ سيرفر |
 
 `checkLogin` بترجّع `{ userId }` لما الدخول ينجح. غير هيك الصفحة بترجع تنعرض مع `error` أو `notice`، وبالـ `step` اللي بدك (مثلاً `"otp"` بعد ما تبعت الرمز). كلمة السر والرمز ما بيرجعوا للفورم أبداً (`safeValues`).
@@ -147,6 +147,84 @@ async function checkLogin({ action, fields }) {
 الصفحة دايماً لازم تبيّن اسم الـ client والـ host اللي رح يروحله الكود (`clientBox`)، لأنه أي حدا بيقدر يسجّل client باسم يختاره.
 
 ---
+
+## مشروع مش Node (PHP مثلاً): sidecar
+
+الـ package بيضل Node، وبيشتغل كـ process صغير جنب مشروع الـ PHP. هاد بيزبط لأن تعامله مع المشروع كله HTTP: الـ access token هو session token تبع المشروع، والأدوات بتستدعي routes المشروع بـ `ctx.api`. الشي الوحيد اللي كان لازم يكون JS هو الـ hooks، و`createHttpHooks` بتحوّلها لطلبات HTTP على المشروع.
+
+```
+client ──> reverse proxy ──> /mcp و /oauth/* و /.well-known/*  ──> الـ sidecar (Node)
+                        ├──> /internal/mcp-hooks/*              ──> مقفول (404)
+                        └──> كل الباقي                          ──> مشروع الـ PHP
+
+الـ sidecar ──> PHP: /internal/mcp-hooks/<hook>   (الـ hooks، بـ secret مشترك)
+الـ sidecar ──> PHP: /api/...                     (ctx.api، بـ Bearer token تبع المستخدم)
+الـ sidecar ──> قاعدة MySQL تبع المشروع           (جداول oauth_* و mcp_activity_log بس)
+```
+
+```js
+const { createConnector, createHttpHooks } = require("mcp-connector-kit");
+
+const connector = createConnector({
+  db: mysql.createPool(process.env.DATABASE_URL),
+  hooks: createHttpHooks({ base: process.env.MCP_HOOKS_BASE, secret: process.env.MCP_HOOK_SECRET }),
+  tools,
+  server: { ... },
+  publicOrigin: process.env.PUBLIC_API_ORIGIN,
+  api: { base: process.env.HOST_API_BASE },   // إجباري هون: بدونه ctx.api بيستدعي الـ sidecar نفسه
+});
+```
+
+مثال كامل جاهز للنسخ بـ [`examples/sidecar/`](examples/sidecar/): `package.json` و `server.js` و `tools.js`. الـ sidecar هو مشروع Node صغير خاص فيك، فـ `mysql2` و `express` و `zod` dependencies تبعه هو، مش تبع الـ package.
+
+### الـ contract بين الـ sidecar والـ PHP
+
+كل hook هو `POST <MCP_HOOKS_BASE>/<اسم الـ hook>`، مع header اسمه `X-MCP-Hook-Secret`، والـ body هو JSON فيه المدخلات بأسمائها. الرد الوحيد المقبول هو `200 {"result": ...}`، وأي شي ثاني بيعتبر فشل.
+
+| الـ hook | الـ body | `result` |
+|---|---|---|
+| `createSession` | `{userId, label, ip}` | `{sessionId, token}` |
+| `verifyToken` | `{token}` | `{user: {id, ...}, sessionId, userAgent}` أو `null` (و `false` أو `[]` بيعتبروا `null`) |
+| `deleteSession` | `{sessionId}` | أي اشي (بيتجاهله). ممكن يوصل مرتين لنفس الـ id، فـ session مش موجودة no-op |
+| `isUserActive` | `{userId}` | `true` أو `false` حرفياً. `1` أو `"true"` بيعتبر فشل |
+| `findSessionIdByToken` | `{token}` | الـ session id أو `null` (و `false` أو `[]` بيعتبروا `null`). لـ token غلط رجّع `null` وما ترمي، وإلا الإلغاء بيرد 503 |
+| `checkLogin` | `{action, fields, ip, userAgent}` | `{userId}` أو `{error, step, notice, values}` |
+
+- كل مفتاح بالـ body موجود دايماً، وقيمته `null` إذا مش معروف. الـ ids بتوصل **نصوص** (`"5"` مش `5`)، لأن الـ store بيخزّنها `varchar`. حوّلها قبل ما تمررها لدالة PHP typed.
+- **`verifyToken` ما بترمي أبداً لـ token غلط.** رجّع `null`. الـ exception أو الـ 500 بيعتبرهم الـ sidecar "المشروع واقع" وبيرد 503، فالـ client ما بيعرف إنه لازم يعيد الربط.
+- **ليش `{"result": ...}`؟** لأن `json_encode` بيحوّل الـ array الفاضية لـ `[]`، والـ frameworks ما بتبعت `null` لحالها مضبوط. لهيك `values: []` و `null` بأي حقل اختياري مقبولين وبيعتبروا "ما في".
+- كل رد بينفحص بـ zod، وأي شكل غلط بيرمي exception (fail closed). الـ exception بتذكر اسم الـ hook ورقم الـ HTTP بس، وما بتذكر الـ secret ولا أي token.
+- الـ redirects ممنوعة (`redirect: "error"`)، عشان الـ secret والـ tokens ما يطلعوا لمكان ثاني. الـ timeout الافتراضي 15 ثانية (`timeoutMs`).
+- `checkLogin` ما بياخد `req` لأنه ما بيعبر الشبكة، فبياخد `ip` و `userAgent` بداله.
+
+### جهة الـ PHP
+
+[`examples/php/McpHooks.php`](examples/php/McpHooks.php) ملف واحد بدون framework، بيفحص الـ secret بـ `hash_equals`، وبيوزّع على الـ hooks، وبيرجّع الغلاف. انسخه للمشروع واستدعيه من route واحد:
+
+```php
+// routes: POST /internal/mcp-hooks/{hook}
+McpHooks::serve(getenv('MCP_HOOK_SECRET'), [
+    'createSession'        => fn (array $a) => ['sessionId' => $id, 'token' => $plainToken],  // session جديدة للمستخدم $a['userId'] مع label = $a['label']
+    'verifyToken'          => fn (array $a) => /* session حيّة ومستخدم فعّال؟ */ $found ? ['user' => ['id' => ..., 'name' => ...], 'sessionId' => ..., 'userAgent' => ...] : null,
+    'deleteSession'        => fn (array $a) => /* احذف $a['sessionId'] */ null,
+    'isUserActive'         => fn (array $a) => (bool) ...,
+    'findSessionIdByToken' => fn (array $a) => /* id أو */ null,
+    'checkLogin'           => fn (array $a) => /* افحص $a['fields'] */ ['userId' => ...],
+]);
+```
+
+بـ Laravel، `McpHooks::dispatch($hook, $request->header('X-MCP-Hook-Secret'), config('services.mcp.hook_secret'), $request->getContent(), $impl)` بترجّع `[status, body]`، فبترجعها `response()->json($body, $status)`. شغّلها برّا الـ middleware تبع الـ auth والـ CSRF.
+
+`test/php.test.js` بيشغّل هاد الملف فعلياً بـ `php -S` وبيفحص الـ contract ضد `json_encode` الحقيقي (بيتخطّى إذا `php` مش موجود).
+
+### شروط مشروع الـ PHP
+
+- sessions على السيرفر بتنفحص بكل طلب، والـ API بيقبل الـ session token كـ `Authorization: Bearer <token>` (Laravel Sanctum بيعمل هيك). نفس الشرط تبع Node، ما تغيّر.
+- **الـ sidecar و MySQL لازم يتفقوا على الـ timezone.** الـ store بيكتب أوقات الانتهاء من Node وبيقارنها بـ `NOW()` تبع MySQL. إذا الـ sidecar على UTC (container مثلاً) والسيرفر على توقيت محلي، كل كود دخول (5 دقايق) بينكتب منتهي من أول لحظة وما حدا بيقدر يربط. المثال بيحل هاد بـ pool فيه `timezone: "Z"` و `SET time_zone = '+00:00'` لكل connection، فبيصير كل اشي UTC بجداول الـ connector بس، و connections الـ PHP ما بتتأثر. إذا كتبت الـ pool بإيدك، حط نفس الإعدادين.
+- **بورت الـ sidecar لازم يوصله الـ proxy بس.** `trust proxy` بياخد IP المستخدم من `X-Forwarded-For`، فأي حدا بيوصل للبورت مباشرة بيختار الـ IP اللي بده (rate limit الدخول، والـ `ip` اللي بيوصل لـ PHP).
+- **مسار الـ hooks ممنوع يكون public.** هاد الـ endpoint بيقدر يعمل session لأي مستخدم بس بالـ secret. اربطه على الشبكة الداخلية أو امنعه بالـ proxy، وخلّي الـ secret 32 حرف عشوائي على الأقل وبرّا الريبو.
+- بعض إعدادات Apache و FastCGI بتشيل header الـ `Authorization` قبل ما يوصل PHP، وهاد بيكسر `ctx.api` بصمت. افحصه بعد النشر (تحت).
+- الـ `ip` اللي بيوصل لـ PHP هو IP المستخدم مثل ما شافه الـ sidecar. صدّقه بس لأنه الطلب جاي مع الـ secret.
 
 ## الأدوات
 
@@ -215,7 +293,7 @@ module.exports = [
 | `POST /oauth/register` | RFC 7591 | تسجيل client عام (`token_endpoint_auth_method: none`) |
 | `GET` و `POST /oauth/authorize` | OAuth 2.1 | صفحة الدخول، وبعد النجاح تحويل مع `code` و `state` و `iss` |
 | `POST /oauth/token` | OAuth 2.1 | `authorization_code` مع PKCE، و `refresh_token` |
-| `POST /oauth/revoke` | RFC 7009 | إلغاء refresh أو access token |
+| `POST /oauth/revoke` | RFC 7009 | إلغاء refresh أو access token. إذا المشروع ما رد (hook رمت exception) الرد 503 مع `Retry-After`، والـ client بيعيد المحاولة |
 
 القواعد الأمنية، وكلها مغطاة بالاختبارات:
 
@@ -224,6 +302,8 @@ module.exports = [
 - client أو redirect URI غلط = صفحة خطأ ومش redirect، عشان السيرفر ما يصير open redirector.
 - الكود بيعيش 5 دقايق وبينستخدم مرة وحدة. الخطوات اللي بتنستخدم مرة وحدة هي `UPDATE … WHERE used_at IS NULL` والـ `affectedRows` بيحدد مين ربح، فطلبين بنفس اللحظة ما بياخدوا نفس الكود. الكود اللي فشل بالـ PKCE بينحرق.
 - الـ refresh token بيعيش 90 يوم وبيتدوّر بكل استخدام: القديم بينلغى، والـ session تبعه بتنحذف، وبينعمل زوج جديد. وبيرتبط بالـ client اللي أخذه.
+- التدوير ما بيحرق الـ token إذا المشروع فشل بالنص. الزوج الجديد بينعمل أول (`isUserActive` ثم `createSession`)، وإلغاء القديم بالـ `UPDATE` المحروس هو آخر خطوة. إذا hook رمت exception الرد 500 `server_error` والـ refresh token والـ access token القديمين بضلوا شغّالين. طلبين تجديد بنفس اللحظة: واحد بيربح، والثاني بيحذف الزوج اللي عمله.
+- الإلغاء ما بيرد 200 إلا لما يخلص. إذا المشروع فشل بالنص الرد 503، والترتيب مختار عشان إعادة المحاولة تكمّل حتى لو المشروع عمل الشغل وضاع بس الرد: بالنوعين الصف بينعلّم ملغي أول وبعدين الـ session بتنحذف، فأي تدوير شغّال بنفس اللحظة بيخسر وبيمسح الزوج اللي عمله. وإعادة المحاولة بتلاقي الـ refresh token بالـ hash حتى لو صار ملغي، فبتكمّل حذف الـ session.
 - المستخدم الموقوف بينقطع بأول طلب (`verifyToken`)، والتجديد بينرفض (`isUserActive`).
 - إلغاء access token بيلغي الـ refresh token تبعه، وما بيلمس session متصفح أبداً.
 - منع الـ iframe على صفحة الدخول: `Content-Security-Policy: frame-ancestors 'none'` و `X-Frame-Options: DENY`.
@@ -233,7 +313,7 @@ module.exports = [
 
 ## بروتوكول MCP
 
-Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، بدون SSE وبدون sessions، فبيشتغل خلف أي proxy أو Cloudflare. الـ methods: `initialize` (بيرجّع نفس الـ protocolVersion إذا مدعوم، وإلا `2025-06-18`)، و `ping`، و `tools/list`، و `tools/call`، و `resources/list` و `resources/templates/list` و `prompts/list` بقوائم فاضية. الـ notifications بتاخد 202. والـ batches مدعومة. `GET` و `DELETE /mcp` بيرجعوا 405.
+Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، بدون SSE وبدون sessions، فبيشتغل خلف أي proxy أو Cloudflare. الـ methods: `initialize` (بيرجّع نفس الـ protocolVersion إذا مدعوم، وإلا `2025-06-18`)، و `ping`، و `tools/list`، و `tools/call`، و `resources/list` و `resources/templates/list` و `prompts/list` بقوائم فاضية. الـ notifications بتاخد 202. والـ batches مدعومة. `GET` و `DELETE /mcp` بيرجعوا 405. بدون token أو بـ token ميّت الرد 401 مع `WWW-Authenticate`، وإذا `verifyToken` رمت exception (المشروع واقع) الرد 503 مع `Retry-After: 5` وبدون `WWW-Authenticate`، عشان الـ client ما يطلب من المستخدم يعيد الربط.
 
 البروتوكول مكتوب يدوياً بدون `@modelcontextprotocol/sdk`، لأن الـ npm registry كان محجوب ببيئة الجهاز والمشروع ما بياخد مكتبات بدون موافقة. لما تتغيّر المواصفات، التحديث بيصير هون بـ `lib/protocol.js` مرة وحدة.
 
@@ -245,6 +325,8 @@ Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، ب�
 - **ما في كشف لإعادة استخدام refresh token.** القديم بعد التدوير بينرفض بس، وما بيلغي الأزواج الجديدة.
 - **الـ annotations تلميح، مش حماية.** Claude و ChatGPT عادةً بيطلبوا تأكيد قبل أداة كتابة، بس هاد قرار الـ client، والمستخدم بيقدر يختار "اسمح دايماً". ونتائج الأدوات فيها نصوص من مصدر خارجي ممكن تحاول توجّه النموذج. خلّي أدوات الكتابة قليلة، وكل وحدة محمية بالـ route نفسه (صلاحية، حدود، idempotency).
 - **جدول `oauth_clients` ما بيتنظّف.** أي حدا بيقدر يسجّل client (10 بالدقيقة لكل IP).
+- **التدوير مش ذرّي مع المشروع بالكامل.** إذا `createSession` انتهى وقتها بس المشروع عمل الـ session فعلاً، بتضل session يتيمة ما حدا معه الـ token تبعها (بتبين بقائمة الجلسات لحد ما تنتهي). وحذف الـ session القديمة بعد التدوير محاولة وحدة: إذا فشل بهديك اللحظة، الـ access token القديم بضل شغّال لحد ما المشروع ينهي الـ session. الحل الكامل بده idempotency key بـ `createSession`، وهاد تغيير بتوقيع الـ hook (major).
+- **مسار الـ hooks بالـ sidecar أقوى من أي اشي ثاني بالـ package.** بالـ secret لحاله بتقدر تعمل session لأي مستخدم. الـ secret لازم يضل سرّي، والمسار لازم يضل داخلي.
 - **SQL خاص بـ MySQL و MariaDB.** Postgres بده store ثاني بنفس الواجهة (`createOAuthStore`).
 
 ---
@@ -252,9 +334,11 @@ Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، ب�
 ## الاختبارات
 
 ```bash
-npm test                                                     # 40 اختبار بدون قاعدة
-MCP_KIT_TEST_DB_URL=mysql://user:pass@127.0.0.1:3306 npm run test:db
+npm test                                                     # بدون قاعدة (اختبار الـ PHP بيتخطّى بدون php)
+MCP_KIT_TEST_DB_URL='mysql://user:pass@127.0.0.1:3306/?allowPublicKeyRetrieval=true' npm run test:db
 ```
+
+MySQL 8.4 وما بعده بيطلب `caching_sha2_password`، و `mysql2` بيرفضها على اتصال بدون TLS إلا مع `allowPublicKeyRetrieval=true` (ما في خطر على `127.0.0.1`). خلّي علامات التنصيص: zsh بيقرأ `?` كـ glob. والمستخدم لازم يكون عنده صلاحية `CREATE DATABASE`.
 
 `test/flow.dbtest.js` بيعمل قاعدة مؤقتة وبيحذفها، وبيمشي الرحلة كاملة على قاعدة حقيقية ومشروع وهمي بالذاكرة: تسجيل، دخول غلط وبعدين صح، رفض verifier غلط، كود بينحرق، طلبين بنفس اللحظة على نفس الكود (واحد بس بيربح)، client ثاني ما بيقدر يستخدم الكود، أدوات عبر loopback، أداة كتابة مرفوضة لموظف، السجل مع `reason` واسم المستخدم، تدوير الـ refresh، مستخدم موقوف، الإلغاء بأنواعه، والتنظيف.
 
@@ -268,6 +352,9 @@ MCP_KIT_TEST_DB_URL=mysql://user:pass@127.0.0.1:3306 npm run test:db
   - `curl -s https://api.example.com/.well-known/oauth-authorization-server` → الـ `issuer` صح وبـ https
   - `curl -si -X POST https://api.example.com/mcp` → 401 مع `WWW-Authenticate: Bearer … resource_metadata="…"`
   - `curl -si "https://api.example.com/oauth/authorize?client_id=x"` → 400 من صفحتك
+- مع الـ sidecar، زيادة:
+  - `curl -si -X POST https://api.example.com/internal/mcp-hooks/verifyToken` من برّا → لازم الـ proxy يقفله (404 أو 403 من عنده). إذا الرد `{"error":"forbidden"}`، يعني الطلب وصل لـ `McpHooks` والمسار مفتوح للعالم
+  - `curl -si https://api.example.com/api/<route محمي> -H "Authorization: Bearer <session token حقيقي>"` → 200. إذا رجع 401 وهو شغّال من المتصفح، الـ Authorization header عم ينشال بالطريق
 
 الربط:
 

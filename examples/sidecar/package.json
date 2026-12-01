@@ -1,0 +1,14 @@
+{
+  "name": "mcp-sidecar",
+  "private": true,
+  "description": "mcp-connector-kit running beside a non-Node host app. Copy this folder into the host's repo.",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "express": "^5.2.1",
+    "mcp-connector-kit": "github:nidaldh/mcp-connector-kit#v0.2.0",
+    "mysql2": "^3.24.6",
+    "zod": "^4.6.5"
+  }
+}

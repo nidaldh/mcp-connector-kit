@@ -100,3 +100,16 @@ test("the default login page escapes the client name and shows the redirect host
 test("safeValues never echoes passwords, codes or tokens back into the form", () => {
   assert.deepEqual(safeValues({ identifier: "a@b.c", password: "x", code: "123456", otp_code: "1", step: "otp" }), { identifier: "a@b.c", step: "otp" });
 });
+
+test("/mcp answers 503, not 401, when verifyToken throws (the host is down, the token is not dead)", async () => {
+  const down = { ...hooks, verifyToken: async () => { throw new Error("ECONNREFUSED"); } };
+  await withApp(connector({ hooks: down }), async (base) => {
+    const r = await fetch(`${base}/mcp`, { method: "POST", headers: { authorization: "Bearer x", "content-type": "application/json" }, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}' });
+    assert.equal(r.status, 503);
+    assert.equal(r.headers.get("www-authenticate"), null, "an outage must not start the client's OAuth flow");
+    assert.ok(r.headers.get("retry-after"));
+    const body = await r.json();
+    assert.equal(body.id, 1);
+    assert.ok(body.error);
+  });
+});

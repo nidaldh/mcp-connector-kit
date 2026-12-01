@@ -9,7 +9,8 @@
  *   app.use(connector.oauthRouter);          // at the root, before the 404 handler
  *   app.use("/mcp", connector.mcpRouter);
  *
- * See README.md for the six hooks and the rest of the options.
+ * See README.md for the six hooks and the rest of the options. A host that
+ * is not a Node process runs this as a sidecar with createHttpHooks().
  */
 
 const { createOAuthStore } = require("./lib/oauthStore");
@@ -24,13 +25,8 @@ const loginPage = require("./lib/loginPage");
 const { makeApi, toolError } = require("./lib/apiClient");
 const { memoryRateLimit } = require("./lib/rateLimit");
 
-const HOOKS = ["createSession", "verifyToken", "deleteSession", "isUserActive", "findSessionIdByToken", "checkLogin"];
-
-function validateHooks(hooks) {
-  const missing = HOOKS.filter((h) => !hooks || typeof hooks[h] !== "function");
-  if (missing.length) throw new Error(`mcp-connector-kit: missing hook(s): ${missing.join(", ")}`);
-  return hooks;
-}
+const { HOOKS, validateHooks } = require("./lib/hooks");
+const { createHttpHooks, SECRET_HEADER } = require("./lib/httpHooks");
 
 /**
  * @param {object} config
@@ -64,6 +60,7 @@ function createConnector(config) {
     codeTtlMs: oauth.codeTtlMs,
     refreshTtlMs: oauth.refreshTtlMs,
     accessTtlSeconds: oauth.accessTtlSeconds,
+    logger,
   });
 
   const appName = page.appName || server.title || server.name;
@@ -114,6 +111,8 @@ module.exports = {
   createConnector,
   HOOKS,
   validateHooks,
+  createHttpHooks,
+  SECRET_HEADER,
   defineTool: tools.defineTool,
   validateTools: tools.validateTools,
   READ: tools.READ,
