@@ -185,9 +185,9 @@ const connector = createConnector({
 |---|---|---|
 | `createSession` | `{userId, label, ip}` | `{sessionId, token}` |
 | `verifyToken` | `{token}` | `{user: {id, ...}, sessionId, userAgent}` أو `null` (و `false` أو `[]` بيعتبروا `null`) |
-| `deleteSession` | `{sessionId}` | أي اشي (بيتجاهله) |
+| `deleteSession` | `{sessionId}` | أي اشي (بيتجاهله). ممكن يوصل مرتين لنفس الـ id، فـ session مش موجودة no-op |
 | `isUserActive` | `{userId}` | `true` أو `false` حرفياً. `1` أو `"true"` بيعتبر فشل |
-| `findSessionIdByToken` | `{token}` | الـ session id أو `null` (و `false` أو `[]` بيعتبروا `null`) |
+| `findSessionIdByToken` | `{token}` | الـ session id أو `null` (و `false` أو `[]` بيعتبروا `null`). لـ token غلط رجّع `null` وما ترمي، وإلا الإلغاء بيرد 503 |
 | `checkLogin` | `{action, fields, ip, userAgent}` | `{userId}` أو `{error, step, notice, values}` |
 
 - كل مفتاح بالـ body موجود دايماً، وقيمته `null` إذا مش معروف. الـ ids بتوصل **نصوص** (`"5"` مش `5`)، لأن الـ store بيخزّنها `varchar`. حوّلها قبل ما تمررها لدالة PHP typed.
