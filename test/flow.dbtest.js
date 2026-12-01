@@ -459,6 +459,20 @@ test("a failing host never burns a refresh token or drops a revocation", { skip 
     assert.equal((await rpc(e.access_token, "ping")).status, 401);
     assert.equal((await refresh(e.refresh_token)).status, 400);
 
+    // ---- a rotation that lands while a revoke waits on the host must lose: no pair outlives the revocation
+    const f = await connect();
+    let rotation;
+    host.hooks.deleteSession = async (id) => {
+      host.hooks.deleteSession = real.deleteSession; // only the revoke's call is slow
+      rotation = await refresh(f.refresh_token); // the client refreshes while the host is still deleting
+      return real.deleteSession(id);
+    };
+    assert.equal((await revoke(f.refresh_token)).status, 200);
+    restore();
+    assert.equal(rotation.status, 400, "a refresh token being revoked cannot be rotated");
+    assert.equal((await rpc(f.access_token, "ping")).status, 401);
+    assert.equal(await liveRefreshRows(), 0, "nothing minted from the revoked token is live");
+
     // ---- an unknown token is still not an error
     assert.equal((await revoke("garbage")).status, 200);
   } finally {
