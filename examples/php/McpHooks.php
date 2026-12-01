@@ -27,7 +27,8 @@ declare(strict_types=1);
  *   deleteSession        {sessionId}                    anything (ignored). May arrive twice for the same id (a
  *                                                       retry after a failure, or the daily purge re-ending a
  *                                                       revoked session): a missing session is a no-op,
- *                                                       not an exception.
+ *                                                       not an exception. The purge call can come days later,
+ *                                                       so never reuse a session id for a new session.
  *   isUserActive         {userId}                       a real bool, never 1/0 or "true"
  *   findSessionIdByToken {token}                        the session id or null (false and [] also mean null).
  *                                                       NEVER throw for a bad or unknown token: a throw or a 500

@@ -491,9 +491,14 @@ test("a failing host never burns a refresh token or drops a revocation", { skip 
     const h = await leak();
     await db.pool.query("UPDATE oauth_refresh_tokens SET revoked_at = NOW() - INTERVAL 8 DAY WHERE revoked_at IS NOT NULL");
 
-    hostDown("deleteSession");
+    let purgeCalls = 0;
+    host.hooks.deleteSession = async () => {
+      purgeCalls++;
+      throw new Error("host down (deleteSession)");
+    };
     await connector.purgeExpired(); // must not throw because the host is down
     restore();
+    assert.equal(purgeCalls, 1, "purge stops at the first failure instead of waiting out a timeout per row");
     assert.equal((await rpc(g.access_token, "ping")).status, 200);
     assert.equal((await revoke(h.access_token)).status, 200);
     assert.equal((await rpc(h.access_token, "ping")).status, 401, "a purge that could not reach the host kept the row, so revoke still owns the session");

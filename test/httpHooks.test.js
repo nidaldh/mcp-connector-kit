@@ -227,6 +227,16 @@ test("a non-200 answer releases its socket at once, not at the timeout", async (
   }
 });
 
+test("a non-200 answer from a fetchImpl with a Node stream body still releases it", async () => {
+  // node-fetch and similar give a Readable (destroy), not a web stream (cancel).
+  const { Readable } = require("node:stream");
+  const body = new Readable({ read() {} });
+  const fetchImpl = async () => ({ status: 500, body });
+  const hooks = createHttpHooks({ base: "http://127.0.0.1:1/h", secret: SECRET, fetchImpl });
+  await assert.rejects(hooks.isUserActive(1), /hook isUserActive failed: HTTP 500/);
+  assert.equal(body.destroyed, true);
+});
+
 test("does not follow a redirect (the secret and tokens stay on the host)", async () => {
   // The redirect target is live and would answer a valid result, so only
   // refusing to follow can make the call fail and leave /steal untouched.
