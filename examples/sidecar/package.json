@@ -7,7 +7,7 @@
   "engines": { "node": ">=20" },
   "dependencies": {
     "express": "^5.2.1",
-    "mcp-connector-kit": "github:nidaldh/mcp-connector-kit#v0.2.1",
+    "mcp-connector-kit": "github:nidaldh/mcp-connector-kit#v0.3.0",
     "mysql2": "^3.24.6",
     "zod": "^4.6.5"
   }

@@ -10,6 +10,7 @@
  *   this process ──> host /internal/mcp-hooks/<hook>  (createHttpHooks, shared secret)
  *   this process ──> host /api/...                    (ctx.api, the user's Bearer token)
  *   this process ──> the host's MySQL database        (oauth_* and mcp_activity_log only)
+ *   host ──> this process /internal/mcp/revokeUser    (password change, deactivation; shared secret)
  *
  * Environment (all required, nothing defaults to this process's own port):
  *   PUBLIC_API_ORIGIN  https://api.example.com  (what clients see)
@@ -20,8 +21,9 @@
  *   PORT               default 3100; BIND default 127.0.0.1 (0.0.0.0 in a container)
  *
  * Two network rules this file cannot enforce:
- *   - The proxy must block /internal/mcp-hooks/*: with the secret, that path
- *     mints a session for any user.
+ *   - The proxy must block /internal/*: with the secret, /internal/mcp-hooks/*
+ *     on the host mints a session for any user, and /internal/mcp/* here logs
+ *     any user out of their connectors.
  *   - This port must be reachable from the proxy only. "trust proxy" takes the
  *     client IP from X-Forwarded-For, so a client that reaches the port
  *     directly picks its own IP (login rate limit, the ip the host sees).
@@ -42,6 +44,7 @@ function env(name) {
 }
 
 const hostApiBase = env("HOST_API_BASE");
+const hookSecret = env("MCP_HOOK_SECRET");
 // UTC on both sides. The kit writes expiry times from JS Dates and compares
 // them with MySQL's NOW(). If this process and the MySQL session disagree on
 // the time zone (a UTC container against a server set to local time), every
@@ -54,7 +57,10 @@ db.on("connection", (conn) => conn.query("SET time_zone = '+00:00'"));
 
 const connector = createConnector({
   db,
-  hooks: createHttpHooks({ base: env("MCP_HOOKS_BASE"), secret: env("MCP_HOOK_SECRET") }),
+  // Add `optional: ["tokensValidAfter", "authorizeActivityAccess"]` once the
+  // host serves those hooks (README). Asking for one it does not serve fails
+  // every refresh, or every read of the activity log.
+  hooks: createHttpHooks({ base: env("MCP_HOOKS_BASE"), secret: hookSecret }),
   tools,
   server: {
     name: "my-app",
@@ -77,6 +83,11 @@ const app = express();
 app.set("trust proxy", 1);
 app.use(connector.oauthRouter);
 app.use("/mcp", connector.mcpRouter);
+// The host calls POST /internal/mcp/revokeUser {"userId": "..."} with the hook
+// secret on a password change, a deactivation and "log out everywhere".
+app.use("/internal/mcp", connector.internalRouter({ secret: hookSecret }));
+// With the authorizeActivityAccess hook, the log can be served from here too:
+// app.use("/mcp-activity", connector.activityRouter);
 app.get("/healthz", (_req, res) => res.json({ ok: true }));
 
 const port = parseInt(process.env.PORT || "3100", 10);

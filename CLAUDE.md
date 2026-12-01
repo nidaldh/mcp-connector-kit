@@ -32,8 +32,10 @@ the quotes: zsh treats an unquoted `?` as a glob. The user needs `CREATE DATABAS
 
 A new test file must match `test/*.test.js` (no DB) or `test/*.dbtest.js`
 (needs `MCP_KIT_TEST_DB_URL`; skipped without it). Any change to OAuth, the
-store or the routers must keep `test/flow.dbtest.js` passing: it is the only
-test of single-use codes, refresh rotation, deactivated users and revocation.
+store or the routers must keep the three `test/*.dbtest.js` files passing:
+they are the only tests of single-use codes, refresh rotation, deactivated
+users, revocation (`revokeUser` included) and what the activity log stores
+and shows. They share `test/helpers/stack.js`.
 
 ## Releasing
 
