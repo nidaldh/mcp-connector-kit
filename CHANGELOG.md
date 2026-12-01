@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 — 2026-12-01
+
+Three small fixes from the 0.2.0 review.
+
+- **`createHttpHooks`: a non-200 answer releases its socket at once.** The body was never read or cancelled, so undici held the socket until the timeout (15 s) aborted it. A host answering 500s under load piled sockets up. The body is now cancelled before the call throws.
+- **`createHttpHooks`: `checkLogin` returning `null`, `false` or `[]` is a bad login, not a server error.** These read as `{}` (an empty outcome), the same as a Node `checkLogin` returning `null`: the login page shows "wrong name or password" instead of the server-error message. The envelope is still required: a missing `result` still fails.
+- **`purgeExpired` ends a revoked row's session before deleting the row.** A revoked row is the only proof that its session was minted for a connector. If the best-effort delete of the old session failed during a rotation, the purge after `keepRevokedDays` used to forget the row, and `/oauth/revoke` then took that still-live access token for a browser session and left it alone. `purgeExpired` now calls `deleteSession` for each revoked row it is about to delete (usually a no-op: the session is already gone). If the host fails, the row stays for the next run and the purge does not throw. Expired rows still go regardless (README, known limits). **`purgeExpired` now calls the `deleteSession` hook**, which relies on 0.2.0's rule that a missing session is a no-op, not an error. It also assumes the host never reuses a session id: the call can come days after the revoke, and a reused id would end an unrelated session.
+- `examples/sidecar/package.json` pins `#v0.2.1`. `package-lock.json` now carries the package version (it still said 0.1.0).
+
+No new SQL. No new dependencies. Hook signatures and tables unchanged.
+
 ## 0.2.0 — 2026-12-01
 
 Non-Node hosts (PHP and others) can use the kit as a sidecar, and a host hook that fails mid-operation no longer burns a refresh token or drops a revocation.

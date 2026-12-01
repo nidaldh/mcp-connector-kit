@@ -25,13 +25,15 @@ declare(strict_types=1);
  *                                                       bad token: a throw or a 500 is read as "host down" (503)
  *                                                       and the client is never told to reconnect.
  *   deleteSession        {sessionId}                    anything (ignored). May arrive twice for the same id (a
- *                                                       retry after a failure): a missing session is a no-op,
+ *                                                       retry after a failure, or the daily purge re-ending a
+ *                                                       revoked session): a missing session is a no-op,
  *                                                       not an exception.
  *   isUserActive         {userId}                       a real bool, never 1/0 or "true"
  *   findSessionIdByToken {token}                        the session id or null (false and [] also mean null).
  *                                                       NEVER throw for a bad or unknown token: a throw or a 500
  *                                                       makes /oauth/revoke answer 503 and the client retry.
  *   checkLogin           {action, fields, ip, userAgent} ['userId' => ...] or ['error' => ..., 'step' => ..., 'notice' => ..., 'values' => [...]]
+ *                                                       (null, false and [] read as an empty outcome: "bad login")
  *
  * SECURITY: this endpoint can mint a session for any user id. Never route it
  * publicly: block /internal/mcp-hooks/* at the reverse proxy (the proxy sends
