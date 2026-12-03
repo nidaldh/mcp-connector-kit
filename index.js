@@ -9,6 +9,8 @@
  *   app.use(connector.oauthRouter);          // at the root, before the 404 handler
  *   app.use("/mcp", connector.mcpRouter);
  *
+ *   app.use("/mcp-upload", connector.uploadRouter);   // only with `uploads` (upload links)
+ *
  * See README.md for the six hooks and the rest of the options. A host that
  * is not a Node process runs this as a sidecar with createHttpHooks().
  */

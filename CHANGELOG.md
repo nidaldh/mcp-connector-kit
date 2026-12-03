@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0 — 2026-12-03
+
+Upload links: a way for a user's image to reach the host. Additive; **no SQL file**. A host that does not set `uploads` changes nothing: its activity rows are byte-for-byte what 1.0.0 wrote.
+
+A model can see an image attached to the conversation but cannot pass its bytes to a tool, so a tool hands out a short-lived link and the bytes arrive on their own road.
+
+- **`createConnector({ uploads: { secret, path, maxBytes, ttlSeconds, texts } })`.** `secret` is required (32+ characters) and turns the feature on; bad values throw at startup. Defaults: path `/mcp-upload`, 10 MB (at most 25 MB), 600 seconds (30 to 3600).
+- **`ctx.uploadLink({ path, method, query, field, fields, label, accept, maxBytes, ttlSeconds })`** returns `{ id, url, expiresAt, direct }` without a network call. `path` follows the `ctx.api` rule (it cannot leave the API origin); `maxBytes` and `ttlSeconds` can only lower the connector's limits. Without `uploads` it throws an error that says how to turn it on.
+- **`connector.uploadRouter`** (null without `uploads`): mount it at `uploads.path`, publicly routed. It serves one static upload page (text in `loginPage.locale`) and a receiver that takes the raw image, checks the type by magic bytes (JPEG, PNG, WebP; GIF when a link asks), and forwards it to the host route as `multipart/form-data` over loopback with the user's own token. Nothing of the host's answer is returned to the browser.
+- **The link is a stateless ticket** (`mcpu1.…`): AES-256-GCM, keyed from `uploads.secret`, holding the user's token and the one route. It travels in the URL fragment, never in a request line. It is not single-use: each forward carries an idempotency key derived from the link **and the file**, so the host route must replace rather than append, or honour the key.
+- **Activity log.** New event `upload`: one row per attempt that had a valid ticket (user, route, type, size, ip, `link_id`; never the file or its name). With `uploads` on, every ticket-shaped string is removed from the arguments, reason, result and error of every row before it is stored, whether or not `activity.redact` is set. `?event=upload` filters the listing.
+- New exports: `createUploadRouter`, `uploadCore`.
+- Not included: files other than images, ChatGPT's `openai/fileParams`, image content in tool results. See README "رفع الصور" and "حدود معروفة".
+
 ## 1.0.0 — 2026-12-01
 
 Five gaps found by a Laravel host running the kit as a sidecar. Four are additive. The fifth is the reason for the major version.
