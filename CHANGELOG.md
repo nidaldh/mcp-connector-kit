@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 — 2026-12-03
+
+Additive; nothing changes for a host that does not set the new option. No SQL changes.
+
+- **`oauth.allowedRedirectHosts`**: an optional list of host names (`["claude.ai", "chatgpt.com"]`). When set, `POST /oauth/register` refuses any redirect URI on another host (400 `invalid_client_metadata`, nothing stored), and `/oauth/authorize` refuses one too (the error page, never a redirect), so clients registered before the list was set stop working. Hosts match exactly, any port, no subdomains; `localhost` must be listed to keep local clients such as the Inspector. An empty list, or an entry that is not a bare host name, throws at startup.
+- Why: dynamic registration is open to anyone, so without a list an attacker can register a client with their own redirect URI and send a user a real sign-in link on the host's domain. The login page shows the redirect host, but a user who signs in anyway hands the attacker a session. Found in a security audit of a host app.
+
 ## 1.0.0 — 2026-12-01
 
 Five gaps found by a Laravel host running the kit as a sidecar. Four are additive. The fifth is the reason for the major version.

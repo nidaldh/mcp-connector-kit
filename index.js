@@ -36,7 +36,7 @@ const { createHttpHooks, SECRET_HEADER } = require("./lib/httpHooks");
  * @param {Array}  config.tools                built with defineTool()
  * @param {object} config.server               { name, title, version, instructions }
  * @param {string} [config.publicOrigin]       e.g. process.env.PUBLIC_API_ORIGIN; set it in production
- * @param {object} [config.oauth]              { scope, resourceName, accessTtlSeconds, refreshTtlMs, codeTtlMs }
+ * @param {object} [config.oauth]              { scope, resourceName, accessTtlSeconds, refreshTtlMs, codeTtlMs, allowedRedirectHosts }
  * @param {object} [config.loginPage]          { appName, locale, texts, identifierType, style, render }
  * @param {object} [config.api]                { base, timeoutMs, appName, messages }
  * @param {object} [config.idempotency]       { header, prefix, separator } for a write tool's automatic key
@@ -77,6 +77,7 @@ function createConnector(config) {
     resourceName: oauth.resourceName || server.title || server.name,
     mcpPath,
     loginPage: { ...page, appName },
+    allowedRedirectHosts: oauth.allowedRedirectHosts,
     rateLimit,
     logger,
     onConnect: activityStore ? (c) => activityStore.recordSafe(activity.buildConnectEntry(c)) : undefined,

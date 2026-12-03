@@ -123,3 +123,35 @@ test("issuedAfter: a grant from the same second as the cut-off is refused, and s
   assert.equal(core.issuedAfter(undefined, 100), false);
   assert.equal(core.issuedAfter(null, 100), false);
 });
+
+// ---- allowedRedirectHosts ---------------------------------------------------
+
+test("normalizeAllowedRedirectHosts: absent is null, a list is lowercased, anything else throws", () => {
+  assert.equal(core.normalizeAllowedRedirectHosts(undefined), null);
+  assert.equal(core.normalizeAllowedRedirectHosts(null), null);
+  assert.deepEqual([...core.normalizeAllowedRedirectHosts(["Claude.AI", " chatgpt.com ", "localhost", "[::1]"])], ["claude.ai", "chatgpt.com", "localhost", "[::1]"]);
+  for (const bad of [[], "claude.ai", ["https://claude.ai"], ["claude.ai/x"], [""], [5]]) {
+    assert.throws(() => core.normalizeAllowedRedirectHosts(bad), /allowedRedirectHosts/);
+  }
+});
+
+test("parseRegistration with allowedRedirectHosts refuses any other host, exact host match only", () => {
+  const policy = { allowedRedirectHosts: core.normalizeAllowedRedirectHosts(["claude.ai", "localhost"]) };
+  assert.equal(core.parseRegistration({ redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] }, policy).ok, true);
+  assert.equal(core.parseRegistration({ redirect_uris: ["http://localhost:6274/cb"] }, policy).ok, true);
+  for (const uri of ["https://evil.example/cb", "https://claude.ai.evil.example/cb", "https://sub.claude.ai/cb", "http://127.0.0.1/cb"]) {
+    assert.equal(core.parseRegistration({ redirect_uris: [uri] }, policy).ok, false, uri);
+  }
+  // One bad URI fails the whole registration.
+  assert.equal(core.parseRegistration({ redirect_uris: ["https://claude.ai/cb", "https://evil.example/cb"] }, policy).ok, false);
+  // Without the option, behaviour is unchanged.
+  assert.equal(core.parseRegistration({ redirect_uris: ["https://evil.example/cb"] }).ok, true);
+});
+
+test("checkAuthorizeRequest with allowedRedirectHosts refuses a client registered before the list (fatal, no redirect)", () => {
+  const client = { client_id: "c", redirect_uris: ["https://evil.example/cb"] };
+  const params = { client_id: "c", redirect_uri: "https://evil.example/cb", code_challenge_method: "S256", code_challenge: "a".repeat(43) };
+  assert.deepEqual(core.checkAuthorizeRequest(params, client), { ok: true });
+  const policy = { allowedRedirectHosts: core.normalizeAllowedRedirectHosts(["claude.ai"]) };
+  assert.deepEqual(core.checkAuthorizeRequest(params, client, policy), { ok: false, fatal: "redirect_mismatch" });
+});
