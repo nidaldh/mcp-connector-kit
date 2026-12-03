@@ -427,3 +427,20 @@ test("the connector's upload router serves the page in the login page's locale a
     await new Promise((resolve) => hostServer.close(resolve));
   }
 });
+
+test("oauth.allowedRedirectHosts: a bad list fails at startup; registration refuses other hosts before any insert", async () => {
+  assert.throws(() => connector({ oauth: { allowedRedirectHosts: [] } }), /allowedRedirectHosts/);
+  assert.throws(() => connector({ oauth: { allowedRedirectHosts: ["https://claude.ai"] } }), /allowedRedirectHosts/);
+  const inserts = [];
+  const db = { query: async (sql) => (/INSERT INTO oauth_clients/.test(sql) && inserts.push(sql), [[]]) };
+  await withApp(connector({ db, oauth: { allowedRedirectHosts: ["claude.ai"] } }), async (base) => {
+    const register = (uri) =>
+      fetch(`${base}/oauth/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [uri] }) });
+    const bad = await register("https://evil.example/cb");
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).error, "invalid_client_metadata");
+    assert.equal(inserts.length, 0);
+    assert.equal((await register("https://claude.ai/api/mcp/auth_callback")).status, 201);
+    assert.equal(inserts.length, 1);
+  });
+});

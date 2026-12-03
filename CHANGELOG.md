@@ -2,7 +2,11 @@
 
 ## 1.1.0 — 2026-12-03
 
-Upload links: a way for a user's image to reach the host. Additive; **no SQL file**. A host that does not set `uploads` changes nothing: its activity rows are byte-for-byte what 1.0.0 wrote.
+Two additive features; **no SQL file**. A host that sets neither new option changes nothing.
+
+### Upload links
+
+A way for a user's image to reach the host. A host that does not set `uploads` keeps activity rows that are byte-for-byte what 1.0.0 wrote.
 
 A model can see an image attached to the conversation but cannot pass its bytes to a tool, so a tool hands out a short-lived link and the bytes arrive on their own road.
 
@@ -13,6 +17,11 @@ A model can see an image attached to the conversation but cannot pass its bytes 
 - **Activity log.** New event `upload`: one row per attempt that had a valid ticket (user, route, type, size, ip, `link_id`; never the file or its name). With `uploads` on, every ticket-shaped string is removed from the arguments, reason, result and error of every row before it is stored, whether or not `activity.redact` is set. `?event=upload` filters the listing.
 - New exports: `createUploadRouter`, `uploadCore`.
 - Not included: files other than images, ChatGPT's `openai/fileParams`, image content in tool results. See README "رفع الصور" and "حدود معروفة".
+
+### `oauth.allowedRedirectHosts`
+
+- **`oauth.allowedRedirectHosts`**: an optional list of host names (`["claude.ai", "chatgpt.com"]`). When set, `POST /oauth/register` refuses any redirect URI on another host (400 `invalid_client_metadata`, nothing stored), and `/oauth/authorize` refuses one too (the error page, never a redirect), so a client registered before the list was set can no longer start a sign-in. **Grants it already holds are not touched**: a refresh token issued earlier keeps working until it expires or is revoked (`connector.revokeUser`). Hosts match exactly, any port, no subdomains; `localhost` must be listed to keep local clients such as the Inspector. An empty list, or an entry that is not a bare host name, throws at startup.
+- Why: dynamic registration is open to anyone, so without a list an attacker can register a client with their own redirect URI and send a user a real sign-in link on the host's domain. The login page shows the redirect host, but a user who signs in anyway hands the attacker a session. Found in a security audit of a host app.
 
 ## 1.0.0 — 2026-12-01
 
