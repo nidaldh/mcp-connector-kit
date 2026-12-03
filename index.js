@@ -22,7 +22,9 @@ const protocol = require("./lib/protocol");
 const core = require("./lib/oauthCore");
 const tools = require("./lib/tools");
 const loginPage = require("./lib/loginPage");
-const { makeApi, toolError } = require("./lib/apiClient");
+const { makeApi, toolError, defaultBase } = require("./lib/apiClient");
+const uploadCore = require("./lib/uploadCore");
+const { createUploadRouter } = require("./lib/uploadRouter");
 const { memoryRateLimit } = require("./lib/rateLimit");
 
 const { HOOKS, OPTIONAL_HOOKS, validateHooks } = require("./lib/hooks");
@@ -40,6 +42,7 @@ const { createHttpHooks, SECRET_HEADER } = require("./lib/httpHooks");
  * @param {object} [config.loginPage]          { appName, locale, texts, identifierType, style, render }
  * @param {object} [config.api]                { base, timeoutMs, appName, messages }
  * @param {object} [config.idempotency]       { header, prefix, separator } for a write tool's automatic key
+ * @param {object} [config.uploads]           { secret, path, maxBytes, ttlSeconds, texts }: upload links (README "رفع الصور")
  * @param {object|false} [config.activity]     { resolveUserName, redact } or false to turn the log off
  * @param {Function} [config.rateLimit]        ({ windowMs, max }) => middleware
  * @param {string} [config.mcpPath]            where the host mounts mcpRouter (default "/mcp")
@@ -53,9 +56,11 @@ function createConnector(config) {
   if (!server.name) throw new Error("mcp-connector-kit: server.name is required");
 
   const rateLimit = config.rateLimit || memoryRateLimit;
+  const uploads = uploadCore.uploadsConfig(config.uploads);
   const activityOn = config.activity !== false;
   const activityStore = activityOn ? createActivityStore({ db, resolveUserName: (config.activity || {}).resolveUserName, logger }) : null;
-  const redaction = activityOn ? { ...activity.redactionConfig((config.activity || {}).redact), logger } : null;
+  // With upload links on, no row may keep a ticket; without them a row is what it always was.
+  const redaction = activityOn ? { ...activity.redactionConfig((config.activity || {}).redact), logger, ...(uploads ? { scrubTickets: true } : {}) } : null;
 
   const store = createOAuthStore({
     db,
@@ -89,6 +94,7 @@ function createConnector(config) {
     instructions,
     api: { appName, ...api },
     idempotency: config.idempotency,
+    uploads,
     publicOrigin,
     mcpPath,
     realm: server.name,
@@ -98,6 +104,22 @@ function createConnector(config) {
       if (activityStore) await activityStore.recordSafe(activity.buildToolCallEntry(call, who, redaction));
     },
   });
+
+  const uploadRouter = uploads
+    ? createUploadRouter({
+        config: uploads,
+        apiBase: api.base || defaultBase(),
+        timeoutMs: api.timeoutMs,
+        idempotency: tools.idempotencyConfig(config.idempotency),
+        page: { appName, locale: page.locale, texts: uploads.texts },
+        rateLimit,
+        logger,
+        onUpload: async (upload) => {
+          logger.log(`[mcp] user=${upload.userId} upload ${upload.outcome} ${upload.bytes ?? 0}b${upload.code ? ` ${upload.code}` : ""}`);
+          if (activityStore) await activityStore.recordSafe(activity.buildUploadEntry(upload));
+        },
+      })
+    : null;
 
   // Built on first read: a host that never mounts it needs no hook for it.
   let activityRouter;
@@ -125,6 +147,11 @@ function createConnector(config) {
     get activityRouter() {
       return getActivityRouter();
     },
+    /**
+     * The upload page and receiver of upload links; null without `uploads`.
+     * Mount it at `uploads.path` (default "/mcp-upload"), publicly routed.
+     */
+    uploadRouter,
     activity: activityStore,
     store,
     /**
@@ -170,4 +197,6 @@ module.exports = {
   createOAuthRouter,
   createMcpRouter,
   createActivityStore,
+  createUploadRouter,
+  uploadCore,
 };
