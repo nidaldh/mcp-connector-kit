@@ -316,3 +316,131 @@ test("a store written to the 0.2 interface (no grantStillValid) still exchanges 
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+// ---- upload links ------------------------------------------------------------
+
+const { CREATE: CREATE_ANN, UPDATE: UPDATE_ANN, uploadCore, createUploadRouter } = require("..");
+
+const UPLOAD_SECRET = "u".repeat(32);
+const linkTools = [
+  defineTool({ name: "link_update", description: "x", annotations: UPDATE_ANN, handler: async (_a, ctx) => ctx.uploadLink({ path: "/api/x/5/photo", label: "X" }) }),
+  defineTool({ name: "link_create", description: "x", annotations: CREATE_ANN, handler: async (_a, ctx) => ctx.uploadLink({ path: "/api/x/5/photo" }) }),
+  defineTool({ name: "link_read", description: "x", handler: async (_a, ctx) => ctx.uploadLink({ path: "http://evil.example/" }) }),
+];
+const sessionHooks = { ...hooks, verifyToken: async (token) => (token === "tok-1" ? { user: { id: 7 }, sessionId: "s1" } : null) };
+
+async function callTool(base, name) {
+  const res = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer tok-1" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } }),
+  });
+  return (await res.json()).result;
+}
+
+test("without uploads there is no upload router and ctx.uploadLink says how to turn it on", async () => {
+  const c = connector({ hooks: sessionHooks, tools: linkTools, activity: false });
+  assert.equal(c.uploadRouter, null);
+  await withApp(c, async (base) => {
+    const out = await callTool(base, "link_update");
+    assert.equal(out.isError, true);
+    assert.match(out.content[0].text, /uploads are not configured/);
+  });
+});
+
+test("a bad uploads option is refused at startup", () => {
+  assert.throws(() => connector({ uploads: { secret: "u".repeat(31) } }), /uploads\.secret/);
+  assert.throws(() => connector({ uploads: { secret: UPLOAD_SECRET, ttlSeconds: 99999 } }), /uploads\.ttlSeconds/);
+  assert.equal(typeof createUploadRouter, "function");
+});
+
+test("with uploads on, every tool gets ctx.uploadLink bound to the caller, the public origin and the API base", async () => {
+  const c = connector({ hooks: sessionHooks, tools: linkTools, activity: false, publicOrigin: "https://api.example.com/", api: { base: "http://127.0.0.1:4555" }, uploads: { secret: UPLOAD_SECRET, path: "/files/up" } });
+  assert.equal(typeof c.uploadRouter, "function");
+  assert.equal(c.uploadRouter, c.uploadRouter, "one router");
+  const key = uploadCore.uploadsConfig({ secret: UPLOAD_SECRET }).key;
+  await withApp(c, async (base) => {
+    for (const name of ["link_update", "link_create"]) {
+      const out = await callTool(base, name);
+      assert.equal(out.isError, false, name);
+      const link = JSON.parse(out.content[0].text);
+      assert.ok(link.url.startsWith("https://api.example.com/files/up/#mcpu1."), link.url.slice(0, 50));
+      assert.equal(link.direct.url, "https://api.example.com/files/up/file");
+      const ticket = uploadCore.openTicket(key, link.direct.ticket, Date.now() / 1000);
+      assert.equal(ticket.tok, "tok-1");
+      assert.equal(ticket.uid, 7);
+      assert.equal(ticket.path, "/api/x/5/photo");
+    }
+    const escaped = await callTool(base, "link_read");
+    assert.equal(escaped.isError, true);
+    assert.match(escaped.content[0].text, /left the API origin/);
+  });
+});
+
+test("the connector's upload router serves the page in the login page's locale and forwards to the API base", async () => {
+  const seen = [];
+  const host = express();
+  host.post("/api/x/5/photo", (req, res) => {
+    seen.push({ auth: req.headers.authorization, type: req.headers["content-type"], idem: req.headers["idempotency-key"] });
+    req.resume();
+    req.on("end", () => res.json({ ok: 1 }));
+  });
+  const hostServer = await new Promise((resolve) => {
+    const s = host.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const logs = [];
+  const c = connector({
+    hooks: sessionHooks,
+    tools: linkTools,
+    activity: false,
+    loginPage: { locale: "ar" },
+    api: { base: `http://127.0.0.1:${hostServer.address().port}` },
+    uploads: { secret: UPLOAD_SECRET },
+    logger: { log: (m) => logs.push(m), error: (m) => logs.push(m) },
+  });
+  const app = express();
+  app.use("/mcp", c.mcpRouter);
+  app.use("/mcp-upload", c.uploadRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const html = await (await fetch(`${base}/mcp-upload/`)).text();
+    assert.ok(html.includes('dir="rtl"'));
+    assert.ok(html.includes("Demo"));
+    const link = JSON.parse((await callTool(base, "link_update")).content[0].text);
+    assert.ok(link.url.startsWith(`${base}/mcp-upload/#`), "without publicOrigin the request's own origin is used");
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("x")]);
+    const up = await fetch(link.direct.url, { method: "POST", body: png, headers: { [link.direct.ticketHeader]: link.direct.ticket } });
+    assert.equal(up.status, 200);
+    assert.deepEqual(await up.json(), { ok: true });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].auth, "Bearer tok-1");
+    assert.match(seen[0].type, /^multipart\/form-data; boundary=/);
+    assert.match(seen[0].idem, /^mcp-[0-9a-f]{48}$/);
+    assert.ok(logs.some((l) => /\[mcp\] user=7 upload ok 9b/.test(l)), logs.join("|"));
+    assert.ok(!logs.join("|").includes("mcpu1."));
+    assert.ok(!logs.join("|").includes("tok-1"));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => hostServer.close(resolve));
+  }
+});
+
+test("oauth.allowedRedirectHosts: a bad list fails at startup; registration refuses other hosts before any insert", async () => {
+  assert.throws(() => connector({ oauth: { allowedRedirectHosts: [] } }), /allowedRedirectHosts/);
+  assert.throws(() => connector({ oauth: { allowedRedirectHosts: ["https://claude.ai"] } }), /allowedRedirectHosts/);
+  const inserts = [];
+  const db = { query: async (sql) => (/INSERT INTO oauth_clients/.test(sql) && inserts.push(sql), [[]]) };
+  await withApp(connector({ db, oauth: { allowedRedirectHosts: ["claude.ai"] } }), async (base) => {
+    const register = (uri) =>
+      fetch(`${base}/oauth/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [uri] }) });
+    const bad = await register("https://evil.example/cb");
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).error, "invalid_client_metadata");
+    assert.equal(inserts.length, 0);
+    assert.equal((await register("https://claude.ai/api/mcp/auth_callback")).status, 201);
+    assert.equal(inserts.length, 1);
+  });
+});

@@ -319,6 +319,68 @@ module.exports = [
 - النتيجة الأطول من 60 ألف حرف بتنقص مع تلميح للنموذج يضيّق الطلب.
 - المفتاح بيفيد بس إذا الـ route نفسه بيحترمه. إذا المشروع ما عنده هيك اشي، ابنيه قبل أي أداة إنشاء.
 
+### رفع الصور (upload links)
+
+النموذج بيشوف الصورة اللي المستخدم أرفقها بالمحادثة، بس **ما بيقدر يمرّر ملفها لأداة**: مدخلات الأداة نص بيكتبه النموذج. فإذا المشروع بده الصورة نفسها (وصل مصروف، صورة منتج)، الأداة بتعطي **رابط رفع** قصير العمر، والصورة بتوصل من طريق ثاني:
+
+```js
+defineTool({
+  name: "attach_expense_receipt",
+  description: "Gives the user a link to upload the receipt photo of an expense.",
+  schema: { expense_id: z.number().int() },
+  annotations: UPDATE,
+  handler: async ({ expense_id }, ctx) => {
+    const link = ctx.uploadLink({
+      path: `/api/expenses/${expense_id}/receipt`,   // route عند المشروع، بيستقبل multipart
+      label: `Receipt for expense ${expense_id}`,    // بيبين للمستخدم بصفحة الرفع
+    });
+    return {
+      upload_page: link.url, expires_at: link.expiresAt, link_id: link.id, direct_upload: link.direct,
+      next: "Ask the user to open upload_page and pick the photo, then confirm with get_expense.",
+    };
+  },
+});
+```
+
+```js
+createConnector({
+  // ...
+  uploads: { secret: process.env.MCP_UPLOAD_SECRET },   // 32 حرف أو أكثر. بدونه الميزة مطفية
+});
+app.use("/mcp-upload", connector.uploadRouter);          // null إذا uploads مش موجود
+```
+
+**شو بيصير:** المستخدم بيفتح `upload_page`، بيختار الصورة، والـ package بيبعتها لـ route المشروع عن طريق loopback **بتوكن المستخدم نفسه**، زي `ctx.api` بالضبط. يعني كل حمايات الـ route (صلاحية، ملكية السجل) شغّالة، والـ package ما بيخزّن الملف أبداً. و `direct_upload` لعميل بيقدر يرفع الـ bytes لحاله: `POST` على `direct.url` والصورة هي الـ body، مع `direct.ticket` بـ header اسمه `direct.ticketHeader`.
+
+خيارات `ctx.uploadLink` (بترجّع فوراً، بدون أي طلب شبكة، وخيار غلط بيرمي خطأ):
+
+| الخيار | الافتراضي | المعنى |
+|---|---|---|
+| `path` | مطلوب | route المشروع. نفس قاعدة `ctx.api`: ما بيطلع برّا الـ origin. |
+| `method` | `"POST"` | `"POST"` أو `"PUT"` بس. |
+| `query` | بدون | query للـ route. |
+| `field` | `"file"` | اسم حقل الملف بالـ multipart. |
+| `fields` | بدون | حقول نصية إضافية بالـ multipart (10 بالكثير، كل قيمة 500 حرف). |
+| `label` | بدون | نص قصير بيبين بالصفحة (200 حرف). |
+| `accept` | jpeg, png, webp | من `image/jpeg` `image/png` `image/webp` `image/gif`. |
+| `maxBytes` | حد الـ connector | بينزّل الحد بس، ما بيرفعه. |
+| `ttlSeconds` | حد الـ connector | بينزّل المدة بس. |
+
+خيارات `uploads`: `secret` (مطلوب)، و `path` (افتراضي `/mcp-upload`، ولازم يطابق وين ركّبت الـ router)، و `maxBytes` (افتراضي 10MB، أقصاه 25MB)، و `ttlSeconds` (افتراضي 600، من 30 لـ 3600)، و `texts` (نصوص الصفحة، ولغتها من `loginPage.locale`).
+
+**العقد مع route المشروع:**
+
+- بيوصله `multipart/form-data` فيه الملف بحقل `field` وأي `fields`، مع `Authorization: Bearer <توكن المستخدم>`.
+- **النوع من محتوى الملف مش من اسمه**: الـ package بيفحص أول bytes، وبيبعت `Content-Type` الصح للملف واسم نظيف (`[A-Za-z0-9_-]` + الامتداد الصح). ملف مش صورة بينرفض قبل ما يوصلك.
+- مع كل رفع `Idempotency-Key` (نفس إعدادات `idempotency`) محسوب من **الرابط والملف**: نفس الصورة مرتين مفتاح واحد، وصورة ثانية على نفس الرابط مفتاح ثاني (عشان المستخدم يصحّح صورة غلط). فالـ route لازم **يستبدل مش يضيف**، أو يحترم المفتاح.
+- رد الـ route **ما بيوصل المتصفح**. الصفحة بتعرض نصوص الـ package بس، ونص الخطأ (`error` بالـ JSON) بيروح لسجل الحركات.
+
+**ترتيب الشغل الصح:** أنشئ السجل أول (المصروف)، بعدين اطلب رابط الرفع عليه، وبعد ما المستخدم يرفع تأكد بأداة قراءة. النموذج ما بيعرف شو ردّ المشروع على الرفع.
+
+**بسجل الحركات:** التذكرة (`mcpu1.…`) بتنشال من كل صف قبل ما ينخزّن، بأي حقل، حتى لو المشروع ما حط قواعد redaction. وكل محاولة رفع بتذكرة صالحة صف لحاله بـ `event = 'upload'`: المستخدم، الـ route، النوع، الحجم، الـ IP، و `link_id` اللي بيربطه باستدعاء الأداة (إذا الأداة رجّعت `link.id`). بدون محتوى الملف وبدون اسمه.
+
+**بالـ sidecar:** `uploadRouter` لازم يكون على مسار **عام** بيوصله المتصفح، عكس مسار الـ hooks.
+
 ### headers و idempotency
 
 `ctx.api` بتاخد `headers` لكل طلب: `api("POST", "/api/x", { body, headers: { "X-Trace": id } })`. الـ `Authorization` و `Cookie` و `Host` و `Proxy-Authorization` و `Content-Length` و `Transfer-Encoding` و `Connection` بضلوا بإيد الـ package: أداة بتحاول تحط واحد منهم بترمي خطأ (بأي حالة أحرف) وما بينبعت اشي. و header باسم أو قيمة غلط (سطر جديد، حروف مش ASCII) بينرفض قبل الإرسال، عشان ما يبين كأنه "الكتابة يمكن صارت".
@@ -423,6 +485,7 @@ defineTool({ name: "list_pages", /* ... */ redact: { fields: [], replaceGlobal: 
 - PKCE S256 إجباري، والـ plain مرفوض.
 - الـ redirect URI لازم https، أو http على localhost بس (للـ Inspector)، ومطابقة حرفية مع المسجّل، بدون fragment أو credentials.
 - client أو redirect URI غلط = صفحة خطأ ومش redirect، عشان السيرفر ما يصير open redirector.
+- **حصر عناوين التحويل (اختياري، 1.1+):** `oauth: { allowedRedirectHosts: ["claude.ai", "claude.com", "chatgpt.com", "localhost"] }`. بدونه أي حدا بقدر يسجّل client بأي عنوان https، ويبعت لموظف رابط دخول حقيقي على دومينك، وإذا الموظف دخل بيروح الـ code لموقع المرسل (الصفحة بتعرض وين رح يتحوّل، بس هذا كل الحماية). معه التسجيل بينرفض لأي host مش بالقائمة (مطابقة حرفية للـ host، أي port، بدون subdomains)، وصفحة الدخول بترفض حتى الـ clients اللي تسجّلوا قبل القائمة. بس الـ grants اللي أخذوها قبل (refresh tokens) بتضل شغّالة لحد ما تنتهي أو تلغيها بـ `revokeUser`. قائمة فاضية أو فيها URL بدل host = خطأ عند التشغيل. لما تحطه تأكد من عناوين الـ callback الحالية لكل client بتستخدمه.
 - الكود بيعيش 5 دقايق وبينستخدم مرة وحدة. الخطوات اللي بتنستخدم مرة وحدة هي `UPDATE … WHERE used_at IS NULL` والـ `affectedRows` بيحدد مين ربح، فطلبين بنفس اللحظة ما بياخدوا نفس الكود. الكود اللي فشل بالـ PKCE بينحرق.
 - الـ refresh token بيعيش 90 يوم وبيتدوّر بكل استخدام: القديم بينلغى، والـ session تبعه بتنحذف، وبينعمل زوج جديد. وبيرتبط بالـ client اللي أخذه.
 - التدوير ما بيحرق الـ token إذا المشروع فشل بالنص. الزوج الجديد بينعمل أول (`isUserActive` ثم `createSession`)، وإلغاء القديم بالـ `UPDATE` المحروس هو آخر خطوة. إذا hook رمت exception الرد 500 `server_error` والـ refresh token والـ access token القديمين بضلوا شغّالين. طلبين تجديد بنفس اللحظة: واحد بيربح، والثاني بيحذف الزوج اللي عمله.
@@ -470,6 +533,15 @@ Stateless: كل `POST /mcp` بيحمل JSON-RPC وبيرجع JSON عادي، ب�
 - **إعادة محاولة `revokeUser` إلها ساعة.** بعدها الـ sessions اللي ما انحذفت بتستنى `purgeExpired` (بعد `keepRevokedDays`). خلّي الإعادة بـ queue job مش يدوية.
 - **`tokensValidAfter` بتقارن بالثانية وبساعتين.** grant انعمل بنفس ثانية الـ cut-off بينرفض (المستخدم بيعيد الربط). وإذا ساعة المشروع سابقة ساعة القاعدة، ربط جديد بهالفرق بينرفض عند أول تجديد.
 - **مسار الـ hooks بالـ sidecar أقوى من أي اشي ثاني بالـ package.** بالـ secret لحاله بتقدر تعمل session لأي مستخدم. الـ secret لازم يضل سرّي، والمسار لازم يضل داخلي.
+- **رابط الرفع بيشتغل لأي حدا معه.** طول مدته (10 دقايق افتراضياً) اللي معه الرابط بيقدر يرفع صورة على هداك الـ route بس، كهداك المستخدم. ما بيقدر يقرأ اشي ولا يوصل route ثاني. خلّي المدة قصيرة.
+- **التذكرة فيها توكن المستخدم، مشفّر.** أمانها من أمان `uploads.secret`: سر متسرّب + رابط ممسوك = الـ session كلها. عامله زي secret الـ hooks. وتغيير السر بيموّت الروابط المفتوحة.
+- **رابط الرفع مش لمرة وحدة.** ما في جدول، فالـ package ما بيقدر يمنع رفع ثاني على نفس الرابط؛ الحماية هي الـ `Idempotency-Key` و route بيستبدل.
+- **النموذج ما بيعرف رد المشروع على الرفع.** "ارفع أول وبعدين أنشئ سجل من الـ id اللي رجع" بده route قراءة عند المشروع (آخر المرفوعات).
+- **الصورة بتنحمل بالذاكرة** عند الـ package قبل ما تنبعت، ولحظة الإرسال نسختين (لحد 2 × `maxBytes` لكل طلب).
+- **التذكرة إلها حجم أقصى (8192 حرف).** `fields` و `label` و `query` طوال (خصوصاً بالعربي) أو توكن طويل بيخلّوا `ctx.uploadLink` ترمي خطأ "too long" بدل ما تعطي رابط ما بيفتح.
+- **صور بس.** PDF وغيره مش مدعوم. و HEIC من الآيفون: Safari بيحوّله JPEG لحاله بصفحة الرفع، بس رفع مباشر لـ HEIC بينرفض (415).
+- **مش مثبت إن Claude بيقدر يرفع لحاله** (`direct_upload`) من بيئته. لازم ينجرّب على deployment حقيقي؛ التصميم مش معتمد عليه، والمستخدم دايماً بيقدر يفتح الصفحة.
+- **`openai/fileParams` تبع ChatGPT مش مدعوم.**
 - **SQL خاص بـ MySQL و MariaDB.** Postgres بده store ثاني بنفس الواجهة (`createOAuthStore`).
 
 ---

@@ -82,3 +82,64 @@ test("redaction is what reaches the table: arguments, a write's result, an error
     await stop();
   }
 });
+
+test("upload links: the ticket never reaches the table, and each upload is a row of its own", { skip }, async () => {
+  const stack = await startStack({ connectorOptions: { uploads: { secret: "u".repeat(32) } } });
+  const { base, host, rpc, stop } = stack;
+  try {
+    const claude = await oauthClient(stack);
+    const owner = await claude.connect();
+    const clerk = await claude.connect("Clerk", "clerk-pw");
+    const call = async (token, args, reason) => (await (await rpc(token, "tools/call", { name: "attach_photo", arguments: { ...args, ...(reason ? { reason } : {}) } })).json()).result;
+
+    const out = await call(owner.access_token, { note_id: 3 });
+    assert.equal(out.isError, false);
+    const link = JSON.parse(out.content[0].text);
+    assert.ok(link.url.startsWith(`${base}/mcp-upload/#mcpu1.`));
+    // The model repeats the link in the reason of its next call.
+    await call(owner.access_token, { note_id: 4 }, `the user says ${link.url} did not open`);
+
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("pixels")]);
+    const send = (l, body) => fetch(l.direct.url, { method: "POST", body, headers: { [l.direct.ticketHeader]: l.direct.ticket, "X-MCP-Upload-Filename": "me.png" } });
+    const up = await send(link, png);
+    assert.equal(up.status, 200);
+    assert.deepEqual(await up.json(), { ok: true });
+    assert.equal(host.photos.length, 1);
+    assert.deepEqual({ ...host.photos[0], type: null, idem: null }, { by: "1", noteId: "3", type: null, bytes: host.photos[0].bytes, idem: null });
+    assert.match(host.photos[0].type, /^multipart\/form-data/);
+    assert.match(host.photos[0].idem, /^mcp-[0-9a-f]{48}$/);
+    assert.ok(host.photos[0].bytes > png.length, "the image inside a multipart body");
+
+    // The host's own guard decides: the clerk may mint a link, the route refuses the upload.
+    const clerkLink = JSON.parse((await call(clerk.access_token, { note_id: 3 })).content[0].text);
+    const refused = await send(clerkLink, png);
+    assert.equal(refused.status, 403);
+    assert.deepEqual(await refused.json(), { error: "forbidden" });
+    assert.equal(host.photos.length, 1);
+
+    const get = async (qs, token) => (await (await fetch(`${base}/admin/activity${qs}`, { headers: { authorization: `Bearer ${token}` } })).json()).rows;
+    const everything = await get("?limit=50", owner.access_token);
+    const dump = JSON.stringify(everything);
+    assert.ok(!dump.includes("mcpu1."), "no ticket in any stored row");
+    assert.ok(!dump.includes(owner.access_token));
+    const minted = everything.find((r) => r.tool === "attach_photo" && r.user_id === "1" && r.arguments.note_id === 3);
+    assert.equal(JSON.parse(minted.result_excerpt).url, `${base}/mcp-upload/#[REDACTED]`);
+    assert.equal(JSON.parse(minted.result_excerpt).id, link.id, "the link id stays, to tie the upload to this call");
+    assert.ok(everything.some((r) => r.reason && r.reason.includes("[REDACTED] did not open")));
+
+    const uploads = await get("?event=upload", owner.access_token);
+    assert.deepEqual(uploads.map((r) => [r.event, r.user_id, r.outcome]), [["upload", "2", "error"], ["upload", "1", "ok"]]);
+    const [failed, ok] = uploads;
+    assert.deepEqual(ok.arguments, { link_id: link.id, method: "POST", path: "/api/notes/3/photo", mime: "image/png", bytes: png.length, label: "Photo of note 3" });
+    assert.equal(ok.user_name, "Owner");
+    assert.equal(ok.tool, null);
+    assert.equal(ok.error_message, null);
+    assert.equal(failed.error_message, "forbidden: 403: owner only");
+    assert.ok(!JSON.stringify(uploads).includes("me.png"), "the client's file name is not stored");
+
+    const mine = await get("?event=upload", clerk.access_token);
+    assert.deepEqual(mine.map((r) => r.user_id), ["2"], "a clerk sees only their own upload rows");
+  } finally {
+    await stop();
+  }
+});

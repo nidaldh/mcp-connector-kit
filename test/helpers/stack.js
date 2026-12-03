@@ -10,7 +10,7 @@ const fs = require("fs");
 const path = require("path");
 const express = require("express");
 const { z } = require("zod");
-const { createConnector, defineTool, CREATE } = require("../..");
+const { createConnector, defineTool, CREATE, UPDATE } = require("../..");
 
 const URL_ENV = process.env.MCP_KIT_TEST_DB_URL;
 const skip = URL_ENV ? false : "set MCP_KIT_TEST_DB_URL to run";
@@ -50,6 +50,7 @@ function fakeHost() {
   ]);
   const sessions = new Map(); // id -> { token, userId, label }
   const notes = [];
+  const photos = []; // { by, noteId, type, bytes, idem }
 
   function bySessionToken(token) {
     for (const [id, s] of sessions) if (s.token === token) return { id, ...s };
@@ -109,6 +110,16 @@ function fakeHost() {
     notes.push({ by: req.user.id, text: req.body.text });
     res.status(201).json({ id: notes.length });
   });
+  // Counts what arrived; a real host would parse the multipart body.
+  app.post("/api/notes/:id/photo", guard, (req, res) => {
+    if (req.user.id !== "1") return res.status(403).json({ error: "owner only" });
+    let bytes = 0;
+    req.on("data", (c) => (bytes += c.length));
+    req.on("end", () => {
+      photos.push({ by: req.user.id, noteId: req.params.id, type: req.headers["content-type"], bytes, idem: req.headers["idempotency-key"] });
+      res.status(201).json({ photo: photos.length });
+    });
+  });
 
   const tools = [
     defineTool({ name: "whoami", description: "The signed-in user.", handler: async (_a, { api }) => api("GET", "/api/me") }),
@@ -120,7 +131,16 @@ function fakeHost() {
       handler: async (a, { api }) => api("POST", "/api/notes", { body: { text: a.text } }),
     }),
   ];
-  return { app, hooks, users, sessions, notes, tools };
+  // Only in a stack that turns upload links on (startStack adds it).
+  const photoTool =
+    defineTool({
+      name: "attach_photo",
+      description: "Gives a link to upload the photo of a note.",
+      schema: { note_id: z.number().int() },
+      annotations: UPDATE,
+      handler: async (a, ctx) => ctx.uploadLink({ path: `/api/notes/${a.note_id}/photo`, label: `Photo of note ${a.note_id}` }),
+    });
+  return { app, hooks, users, sessions, notes, photos, tools, photoTool };
 }
 
 /** A throwaway database, the fake host on a random port, and the connector mounted on it. */
@@ -134,7 +154,7 @@ async function startStack({ wrapDb = (pool) => pool, connectorOptions = {}, moun
   const connector = createConnector({
     db: wrapDb(db.pool),
     hooks: host.hooks,
-    tools: host.tools,
+    tools: connectorOptions.uploads ? [...host.tools, host.photoTool] : host.tools,
     server: { name: "demo", title: "Demo", instructions: "A demo." },
     api: { base },
     activity: { resolveUserName: async (id) => host.users.get(String(id))?.name },
@@ -144,6 +164,7 @@ async function startStack({ wrapDb = (pool) => pool, connectorOptions = {}, moun
   host.app.use(connector.oauthRouter);
   host.app.use("/mcp", connector.mcpRouter);
   if (mountActivity) host.app.use("/admin/activity", connector.activityRouter);
+  if (connector.uploadRouter) host.app.use("/mcp-upload", connector.uploadRouter);
 
   const form = (body) => ({ method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(body).toString() });
   const rpc = (token, method, params, id = 1) =>
