@@ -333,3 +333,38 @@ test("other methods on the receiver are not served", async () => {
     assert.equal(seen.length, 0);
   });
 });
+
+test("a host body parser that ran first does not lift the link's limit", async () => {
+  const config = core.uploadsConfig({ secret: "k".repeat(40) });
+  const fetchImpl = hostFetch();
+  const uploads = [];
+  const app = express();
+  app.use(express.raw({ type: () => true, limit: "1mb" }));
+  app.use("/mcp-upload", createUploadRouter({ config, apiBase: API, idempotency: idempotencyConfig(), rateLimit: memoryRateLimit, fetchImpl, onUpload: (u) => uploads.push(u), logger: quiet }));
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const link = core.makeUploadLink({ config, origin, apiBase: API, token: TOKEN, userId: 7 })({ path: "/a", maxBytes: 100 });
+    const send = (body) => fetch(link.direct.url, { method: "POST", body, headers: { "X-MCP-Upload-Ticket": link.direct.ticket } });
+    const big = await answer(await send(Buffer.concat([PNG, Buffer.alloc(200)])));
+    assert.equal(big.status, 413);
+    assert.deepEqual(big.json, { error: "too_large" });
+    assert.equal(fetchImpl.seen.length, 0);
+    assert.deepEqual([uploads[0].outcome, uploads[0].code], ["error", "too_large"]);
+    assert.equal((await answer(await send(PNG))).status, 200, "a body within the limit still goes through");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("the page without its trailing slash redirects to the one its relative calls need", async () => {
+  await withRouter({}, async ({ origin, seen }) => {
+    const res = await fetch(`${origin}/mcp-upload?x=1`, { redirect: "manual" });
+    await res.text();
+    assert.equal(res.status, 308);
+    assert.equal(res.headers.get("location"), "/mcp-upload/");
+    assert.equal(seen.length, 0);
+  });
+});

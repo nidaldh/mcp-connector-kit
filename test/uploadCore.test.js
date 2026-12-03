@@ -179,3 +179,16 @@ test("uploadIdempotencyKey: one key per link and file", () => {
   assert.notEqual(core.uploadIdempotencyKey(cfg, "j2", a), k);
   assert.match(core.uploadIdempotencyKey({ prefix: "x", separator: "_" }, "j1", a), /^x_[0-9a-f]{48}$/);
 });
+
+test("uploadLink: a link too long to ever be opened is refused when it is made, not when it is used", () => {
+  const cfg = config();
+  const mk = linker({}, cfg);
+  const arabic = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`k${i}`, "ص".repeat(500)]));
+  assert.throws(() => mk({ path: "/a", fields: arabic, label: "ص".repeat(200) }), /^Error: ctx\.uploadLink: .*too long/);
+  assert.throws(() => mk({ path: "/a", query: { q: "x".repeat(9000) } }), /too long/);
+  assert.throws(() => linker({ token: "t".repeat(6000) }, cfg)({ path: "/a" }), /too long/);
+  // Whatever is handed out can be opened.
+  const ok = mk({ path: "/a", fields: { note: "ص".repeat(500) }, label: "ص".repeat(200) });
+  assert.ok(ok.direct.ticket.length <= core.MAX_TICKET_CHARS);
+  assert.ok(core.openTicket(cfg.key, ok.direct.ticket, NOW_S));
+});

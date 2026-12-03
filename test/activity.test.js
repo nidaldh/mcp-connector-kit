@@ -343,3 +343,12 @@ test("an upload row says who sent what where, and never the file or its name", (
   assert.ok(early.error_message.length <= a.MAX_ERROR_CHARS + 1);
   assert.ok(early.error_message.startsWith("too_large: xxx"));
 });
+
+test("a ticket is removed wherever the model put it: an object key, or deeper than the walk goes", () => {
+  let deep = { t: TICKET };
+  for (let i = 0; i < 55; i++) deep = { d: deep };
+  const row = a.buildToolCallEntry(linkCall({ args: { [TICKET]: 1, list: [{ [`x ${TICKET}`]: TICKET }], deep } }), who, { scrubTickets: true });
+  assert.ok(!row.arguments.includes("mcpu1"), row.arguments.slice(0, 120));
+  assert.deepEqual(Object.keys(JSON.parse(row.arguments)).sort(), ["[REDACTED]", "deep", "list"]);
+  assert.deepEqual(a.scrubTickets({ [TICKET]: { [TICKET]: 2 } }), { "[REDACTED]": { "[REDACTED]": 2 } });
+});
