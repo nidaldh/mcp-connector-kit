@@ -256,3 +256,90 @@ test("a key named __proto__ is kept in the row like any other, and can be redact
   const row = a.buildToolCallEntry(writeCall({ args, text: "{}", value: {} }), who, red(["password"]));
   assert.equal(row.arguments, '{"__proto__":{"password":"[REDACTED]"},"a":1}');
 });
+
+// ---- upload links ------------------------------------------------------------
+
+const TICKET = "mcpu1." + "Ab3_-".repeat(40);
+const linkCall = (extra = {}) => ({
+  name: "attach_receipt",
+  isWrite: true,
+  args: { expense_id: 5, note: `resend ${TICKET}`, nested: [{ link: TICKET }] },
+  reason: `the user opened https://h/mcp-upload/#${TICKET} twice`,
+  outcome: "ok",
+  text: JSON.stringify({ upload_page: `https://h/mcp-upload/#${TICKET}`, direct: { ticket: TICKET } }),
+  ...extra,
+});
+
+test("with uploads on, a ticket is removed from every stored field of a row, with or without redaction rules", () => {
+  for (const redaction of [{ scrubTickets: true }, { ...red(["password"]), scrubTickets: true }]) {
+    const row = a.buildToolCallEntry(linkCall(), who, redaction);
+    for (const field of ["arguments", "reason", "result_excerpt"]) {
+      assert.ok(!row[field].includes("mcpu1."), field);
+      assert.ok(row[field].includes("[REDACTED]"), field);
+    }
+    assert.equal(JSON.parse(row.arguments).expense_id, 5);
+    assert.equal(JSON.parse(row.result_excerpt).upload_page, "https://h/mcp-upload/#[REDACTED]");
+  }
+  const failed = a.buildToolCallEntry(linkCall({ outcome: "error", text: `Error: bad ${TICKET}` }), who, { scrubTickets: true });
+  assert.equal(failed.error_message, "Error: bad [REDACTED]");
+});
+
+test("without uploads a row is untouched, ticket-shaped text included", () => {
+  for (const redaction of [undefined, {}, red(undefined)]) {
+    const row = a.buildToolCallEntry(linkCall(), who, redaction);
+    assert.ok(row.result_excerpt.includes(TICKET));
+    assert.ok(row.reason.includes(TICKET.slice(0, 50)));
+    assert.deepEqual(JSON.parse(row.arguments), linkCall().args);
+  }
+});
+
+test("the ticket scrub runs before the size cap: no fragment of a ticket survives a cut", () => {
+  const text = "x".repeat(a.MAX_RESULT_CHARS - 30) + TICKET + " tail";
+  const row = a.buildToolCallEntry(linkCall({ text, args: { pad: "y".repeat(a.MAX_ARGS_CHARS - 40), t: TICKET } }), who, { scrubTickets: true });
+  assert.ok(!row.result_excerpt.includes("mcpu1"));
+  assert.ok(!row.arguments.includes("mcpu1"));
+});
+
+test("scrubTickets walks values and leaves everything else as it was", () => {
+  assert.equal(a.scrubTickets(`a ${TICKET} b ${TICKET}`), "a [REDACTED] b [REDACTED]");
+  assert.deepEqual(a.scrubTickets({ a: [TICKET, 5, null, { b: TICKET }], c: true }), { a: ["[REDACTED]", 5, null, { b: "[REDACTED]" }], c: true });
+  assert.equal(a.scrubTickets("mcpu1.short"), "mcpu1.short");
+  assert.equal(a.scrubTickets(null), null);
+  assert.equal(a.scrubTickets(7), 7);
+});
+
+test("upload rows can be filtered", () => {
+  assert.equal(a.EVENTS.UPLOAD, "upload");
+  assert.equal(a.parseListFilters({ event: "upload" }).event, "upload");
+});
+
+test("an upload row says who sent what where, and never the file or its name", () => {
+  const base = { userId: 7, linkId: "ab".repeat(16), method: "POST", path: "/api/expenses/5/receipt", mime: "image/png", bytes: 1234, label: "Receipt", ip: "9.9.9.9", durationMs: 41.4 };
+  const ok = a.buildUploadEntry({ ...base, outcome: "ok" });
+  assert.deepEqual(
+    { ...ok, arguments: JSON.parse(ok.arguments) },
+    {
+      event: "upload",
+      user_id: 7,
+      session_id: null,
+      client_id: null,
+      client_name: null,
+      tool: null,
+      is_write: 1,
+      outcome: "ok",
+      arguments: { link_id: "ab".repeat(16), method: "POST", path: "/api/expenses/5/receipt", mime: "image/png", bytes: 1234, label: "Receipt" },
+      reason: null,
+      result_excerpt: null,
+      error_message: null,
+      duration_ms: 41,
+      ip: "9.9.9.9",
+    },
+  );
+  const failed = a.buildUploadEntry({ ...base, mime: undefined, label: null, outcome: "error", code: "forbidden", status: 403, detail: `no ${TICKET} for you` });
+  assert.equal(failed.outcome, "error");
+  assert.equal(failed.error_message, "forbidden: 403: no [REDACTED] for you");
+  assert.deepEqual(Object.keys(JSON.parse(failed.arguments)), ["link_id", "method", "path", "bytes"]);
+  const early = a.buildUploadEntry({ ...base, outcome: "error", code: "too_large", detail: "x".repeat(5000) });
+  assert.ok(early.error_message.length <= a.MAX_ERROR_CHARS + 1);
+  assert.ok(early.error_message.startsWith("too_large: xxx"));
+});
