@@ -246,8 +246,9 @@ append, or honour the key.
 - **Each upload attempt that passes ticket validation is one row**: event
   `upload`, the user id from the ticket, tool column empty, outcome `ok` or
   `error`, arguments `{ link_id, method, path, mime, bytes, label }`, on failure the
-  host's status and error detail (through the host's redaction rules and the
-  existing error cap), and the uploader's ip. The table has no user-agent
+  host's status and its `error` string when it sent one (ticket-scrubbed and
+  cut to the existing error cap; field redaction rules do not apply to free
+  text), and the uploader's ip. The table has no user-agent
   column and this design adds none; `client_name` stays empty. No file content, no
   file name from the client. A refused ticket writes no row (there is no
   trusted user to attach it to).
